@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "mutation-agent"
+version = "0.1.0"
+description = "Automated mutation testing with LLM-powered test generation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mutmut>=2.0.0",
+    "pytest>=7.0.0",
+    "python-dotenv>=0.19.0",
+]
+
+[project.scripts]
+mutation-agent = "mutation_agent.cli:main"
+
+[project.optional-dependencies]
+mutahunter = [
+    "mutahunter @ git+https://github.com/codeintegrity-ai/mutahunter.git",
+]
