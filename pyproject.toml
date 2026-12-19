@@ -1,23 +1,27 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
-build-backend = "setuptools.backends._legacy:_Backend"
+requires = ["uv_build>=0.14.0,<0.15"]
+build-backend = "uv_build"
 
 [project]
 name = "mutation-agent"
-version = "0.1.0"
-description = "Automated mutation testing with LLM-powered test generation"
+version = "2.0.0"
+description = "Find gaps in Python tests with mutmut and verify tests proposed by Codex"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
-    "mutmut>=2.0.0",
-    "pytest>=7.0.0",
-    "python-dotenv>=0.19.0",
+    "mutmut==3.10.0",
+    "pytest>=8",
 ]
 
 [project.scripts]
 mutation-agent = "mutation_agent.cli:main"
 
 [project.optional-dependencies]
-mutahunter = [
-    "mutahunter @ git+https://github.com/codeintegrity-ai/mutahunter.git",
-]
+openai = ["openai>=2", "python-dotenv>=1"]
+
+[dependency-groups]
+dev = ["openai>=2", "python-dotenv>=1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["mutants", ".mutation_agent_cache"]

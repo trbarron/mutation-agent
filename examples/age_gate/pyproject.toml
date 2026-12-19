@@ -1,0 +1,18 @@
+[project]
+name = "age-gate-example"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+norecursedirs = ["mutants"]
+
+[tool.mutmut]
+source_paths = ["src/age_gate"]
+pytest_add_cli_args_test_selection = ["tests/"]
+on_dependency_change = "rerun"
+
+[tool.mutation_agent]
+test_file = "tests/test_age.py"
+hints_file = "HINTS.md"
