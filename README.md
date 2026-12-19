@@ -1,96 +1,64 @@
-# mutation-agent
+# Mutation Agent
 
-Automated mutation testing with LLM-powered test generation. A closed-loop pipeline that generates mutants, triages them with an LLM, generates tests to kill the survivors, and self-corrects failures.
+Find gaps in a Python test suite, use Codex to propose tests, and verify each test against the original code and one specific mutation. Run locally on macOS or Linux with Python 3.12+ and pytest. The offline workflow needs neither Codex nor an API key.
 
-Inspired by Meta's [ACH: Mutation-Guided LLM-based Test Generation](https://engineering.fb.com/2025/02/05/security/revolutionizing-software-testing-llm-powered-bug-catchers-meta-ach/).
+## Install in another project
 
-## Quick Start
-
-```bash
-pip install -e .
-export OPENAI_API_KEY=sk-...
-
-# Run against your project
-cd /path/to/your/project
-python -m mutation_agent --source-file my_module.py --test-file test_my_module.py
-```
-
-## How It Works
-
-```
-┌──────────────┐    ┌───────────┐    ┌──────────────┐    ┌──────────┐    ┌──────────┐
-│   Mutate     │───>│  Triage   │───>│   Generate   │───>│  Verify  │───>│  Commit  │
-│  (mutmut /   │    │  (LLM)    │    │   Test (LLM) │    │  (pytest │    │  (PR)    │
-│  mutahunter) │    │           │    │              │    │  + swap) │    │          │
-└──────────────┘    └───────────┘    └──────┬───────┘    └────┬─────┘    └──────────┘
-                                           │                  │
-                                           └──── Fix (LLM) <──┘
-                                             (up to 5 attempts)
-```
-
-1. **Mutation Generation**: Runs mutmut (rule-based) or mutahunter (LLM-powered) to generate code mutations
-2. **LLM Triage**: Filters survived mutants -- skips cosmetic changes (print statements, logging), keeps mutations that affect correctness
-3. **Pre-Filter**: Bulk-checks all mutants against existing tests, skipping already-killed ones
-4. **Test Generation**: LLM generates targeted tests with full source context
-5. **Self-Correction**: Automatically fixes failed tests using error tracebacks (up to 5 iterations)
-6. **Verification**: Confirms tests pass with original code and fail with mutant code
-
-## CLI Options
+Install the tool **in your project's development environment** so pytest can import your application and dependencies. Choose a reviewed commit from this repository and replace `<commit>` below with its full SHA.
 
 ```bash
-python -m mutation_agent [OPTIONS]
-
-Required:
-  --source-file FILE        Source file to mutate (e.g., my_module.py)
-  --test-file FILE          Test file (e.g., test_my_module.py)
-
-Options:
-  --auto                    Auto mode: skip human approval, create PR at end
-  --dry-run                 Don't modify files or create PR
-  --limit N                 Process only first N mutants
-  --skip-mutation           Use existing mutation results
-  --skip-triage             Use existing triage results
-  --mutation-engine ENGINE  mutmut (default) or mutahunter
-  --base-branch BRANCH      Base branch for PR (default: main)
-  --project-dir DIR         Project directory (default: cwd)
+uv add --dev "mutation-agent @ git+https://github.com/trbarron/mutation-agent.git@<commit>"
 ```
 
-## Examples
+Merge these settings into your project's `pyproject.toml`. Adjust both paths. The test file must already exist and be part of the mutation test selection.
+
+```toml
+[tool.mutmut]
+source_paths = ["src/mypkg"]
+pytest_add_cli_args_test_selection = ["tests/"]
+on_dependency_change = "rerun"
+
+[tool.mutation_agent]
+test_file = "tests/test_core.py"
+base_branch = "main"
+```
+
+Add `mutants/` and `.mutation_agent_cache/` to `.gitignore`. Set pytest's `testpaths` to your test directory so it skips generated copies. Commit the configuration and lockfile. Run from the project's root.
 
 ```bash
-# Interactive mode -- approve each test before applying
-python -m mutation_agent --source-file app.py --test-file test_app.py
-
-# Fully automated -- generates tests, verifies, creates PR
-python -m mutation_agent --source-file app.py --test-file test_app.py --auto
-
-# Quick test with 5 mutants
-python -m mutation_agent --source-file app.py --test-file test_app.py --limit 5 --auto
-
-# Skip mutation step (re-use cached results)
-python -m mutation_agent --source-file app.py --test-file test_app.py --skip-mutation
-
-# Use LLM-powered mutations (slower but finds semantic bugs)
-python -m mutation_agent --source-file app.py --test-file test_app.py --mutation-engine mutahunter
+uv run --locked pytest -q
+uv run --locked mutation-agent --no-llm
+uv run --locked mutation-agent --no-llm --diff-base origin/main
 ```
 
-## LLM Models
+Inspect the report under `.mutation_agent_cache/runs/`. A survivor can be a missing test, an equivalent change or a sign that the current code is wrong. The [playbook](docs/PLAYBOOK.md) explains how to tell them apart and includes a case study from Cat Finder.
 
-| Component | Model | Purpose |
-|-----------|-------|---------|
-| Triage | gpt-4o-mini | Yes/no classification of mutant importance |
-| Test generation | gpt-5-mini | Writing correct test code with mocks |
-| Test fixer | gpt-4o-mini | Fixing failing tests from error tracebacks |
-| Mutahunter | gpt-5-mini | Generating semantic mutations (optional) |
+## Propose tests with Codex
 
-## Environment
+Install the Codex CLI and sign in through ChatGPT with `codex login`. Use only code you can share with the provider. The CLI receives selected code, tests and failure output. Generated tests execute **before** you approve keeping them. Run this step in a disposable environment with restricted access to the network, files and credentials.
 
-- `OPENAI_API_KEY` -- required for LLM calls
-- Python 3.10+ for mutmut engine
-- Python 3.11 required for mutahunter engine
+```bash
+codex login status
+uv run --locked mutation-agent --dry-run --limit 10
+uv run --locked mutation-agent --limit 10
+```
 
-## References
+Codex uses your plan allowance. There is no automatic API fallback. To opt in to API billing, install the `openai` extra and select `--provider openai`. See the [CLI reference](docs/REFERENCE.md) for model selection, quality checks and optional GitHub actions.
 
-- [Meta's ACH: Mutation-Guided LLM-based Test Generation](https://engineering.fb.com/2025/02/05/security/revolutionizing-software-testing-llm-powered-bug-catchers-meta-ach/)
-- [mutmut](https://github.com/boxed/mutmut)
-- [mutahunter](https://github.com/codeintegrity-ai/mutahunter)
+## Verify the installation
+
+[Run the age threshold example](examples/age_gate/README.md) to check the full offline measurement on a small project. It starts with two passing tests and two surviving mutations. A single boundary test should kill both. The [consumer workflow](examples/mutations.yml) runs changed-function checks without model credentials.
+
+## Upgrading from 0.1
+
+Version 2 replaces the previous CLI and removes Mutahunter. Move source paths, the target test file and the base branch into the configuration above. Run from the target project's root. Use `--fresh-triage` to ignore cached decisions. `--auto` keeps verified tests locally. Publishing requires `--pr each` or `--pr batch`. The `python -m mutation_agent` entry point remains available.
+
+## Develop this package
+
+```bash
+uv sync --locked
+uv run --locked pytest -q
+uv build --wheel
+```
+
+The tests run real mutmut against disposable Git projects. Model calls and GitHub publishing are simulated. No API keys or GitHub account are required. Update the package in one place, then upgrade each consuming repository by changing its pinned revision and reviewing its lockfile and offline score.

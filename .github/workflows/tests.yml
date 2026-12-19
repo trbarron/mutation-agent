@@ -1,0 +1,35 @@
+name: Test and package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run --locked pytest -q
+      - run: uv build --wheel
+      - name: Run the installed wheel in a separate project
+        run: |
+          demo=$(mktemp -d)
+          cp -R examples/age_gate/. "$demo/"
+          uv venv "$demo/.venv" --python 3.12
+          uv pip install --python "$demo/.venv/bin/python" dist/*.whl
+          cd "$demo"
+          git init -q
+          .venv/bin/mutation-agent --no-llm
+          .venv/bin/python -c 'import json; assert json.load(open("mutants/mutmut-cicd-stats.json"))["survived"] == 2'
+          printf '\n\ndef test_boundary():\n    assert allowed(18)\n' >> tests/test_age.py
+          .venv/bin/mutation-agent --no-llm
+          .venv/bin/python -c 'import json; assert json.load(open("mutants/mutmut-cicd-stats.json"))["killed"] == 2'

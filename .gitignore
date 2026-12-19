@@ -10,3 +10,6 @@ venv/
 .mutation_agent_cache/
 logs/
 *.log
+
+mutants/
+.pytest_cache/
