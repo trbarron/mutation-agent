@@ -17,12 +17,11 @@ from itertools import batched, groupby
 
 from . import source_context as sc
 from .config import Config
-from .codex import CodexError
-from .llm import LLM, strict_schema
+from .llm import LLM, ProviderError, strict_schema
 from .mutation import Mutant
 from .runlog import RunLog
 
-PROMPT_VERSION = "triage-v2.2"
+PROMPT_VERSION = "triage-v2.3"
 VERDICTS = ("ignore", "write_test", "report_bug")
 
 # Property order matters: strict structured output is generated in this order,
@@ -110,11 +109,12 @@ class TriageResult:
 
 def build_prompt(cfg: Config, mutant: Mutant, test_source: str, *, shared: bool = False) -> str:
     function = sc.function_context(cfg, mutant)
-    examples = sc.extract_tests(test_source, mutant.covering_tests)
+    examples = sc.extract_tests(test_source, mutant.covering_tests, root=cfg.root)
     header = sc.header_of_test_file(test_source)
     header_lines = header.splitlines()
     if len(header_lines) > 60:
         header = "\n".join(header_lines[:60] + ["# ... (truncated)"])
+    fixtures = sc.extract_fixtures(cfg, test_source)
     parts = [] if shared else [
         f"Mutant: {mutant.name}",
         f"Status: {mutant.status}",
@@ -132,15 +132,34 @@ def build_prompt(cfg: Config, mutant: Mutant, test_source: str, *, shared: bool 
     ]
     parts += [f"```python\n{e}\n```" for e in examples] or ["(none)"]
     parts += ["", f"Top of {cfg.test_file} (imports and shared setup):", "```python", header, "```"]
+    if fixtures:
+        parts += ["", "Available pytest fixtures:", "```python", fixtures, "```"]
     hints = cfg.hints()
     if hints:
         parts += ["", "Notes about this repository:", hints]
     return "\n".join(parts)
 
 
-def _cache_key(cfg: Config, mutant: Mutant, prompt: str) -> str:
+def _cache_key(cfg: Config, mutant: Mutant, test_source: str, prompt: str) -> str:
+    """Key triage answers on code, diff, covering tests and hints — not unrelated test-file header edits."""
     h = hashlib.sha256()
-    for part in (PROMPT_VERSION, cfg.provider, cfg.triage_model, mutant.name, prompt):
+    if mutant.source_file and (cfg.root / mutant.source_file).is_file():
+        function = sc.function_context(cfg, mutant)
+        examples = sc.extract_tests(test_source, mutant.covering_tests, root=cfg.root)
+        parts = (
+            PROMPT_VERSION,
+            cfg.provider,
+            cfg.triage_model,
+            mutant.name,
+            mutant.status,
+            mutant.diff,
+            function,
+            "\n".join(examples),
+            cfg.hints(),
+        )
+    else:
+        parts = (PROMPT_VERSION, cfg.provider, cfg.triage_model, mutant.name, prompt)
+    for part in parts:
         h.update(part.encode())
         h.update(b"\0")
     return h.hexdigest()
@@ -167,10 +186,10 @@ class TriageCache:
 
 def rule_triage(cfg: Config, mutant: Mutant) -> TriageResult | None:
     """Decide without an LLM when a simple rule can."""
-    orig_fn, _ = sc.original_function(cfg, mutant)
     mut_fn = sc.mutant_function(cfg, mutant)
     if mut_fn is None:
         return None
+    orig_fn, _ = sc.original_function(cfg, mutant, mut_fn=mut_fn)
     reason = sc.cosmetic_reason(orig_fn, mut_fn)
     if reason:
         kind = "equivalent" if reason.startswith("identical") else "cosmetic"
@@ -232,10 +251,10 @@ different behavior contracts and possible bug fixes in separate groups."""
         result = {key: entry[key] for key in SCHEMA["properties"]}
         for number in entry["numbers"]:
             if number not in by_number or number in answers:
-                raise CodexError(f"Unexpected or repeated mutation number {number} in triage")
+                raise ProviderError(f"Unexpected or repeated mutation number {number} in triage")
             answers[number] = result
     if answers.keys() != by_number.keys():
-        raise CodexError(f"Missing triage results for {by_number.keys() - answers.keys()}")
+        raise ProviderError(f"Missing triage results for {by_number.keys() - answers.keys()}")
     return [(m, key, answers[m.number]) for m, _, key in batch]
 
 
@@ -244,7 +263,7 @@ def triage_all(
 ) -> list[TriageResult]:
     """Rules first, then the cache, then the LLM. With ``use_llm=False`` (CI without
     an API key) whatever the rules cannot decide is returned as ``untriaged``."""
-    test_source = cfg.test_path.read_text()
+    test_source = cfg.test_path.read_text() if cfg.test_file and cfg.test_path.exists() else ""
     cache = TriageCache(cfg) if use_llm else None
     results: dict[str, TriageResult] = {}
     pending = []
@@ -259,7 +278,7 @@ def triage_all(
             results[mutant.name] = TriageResult(mutant, "untriaged", "none", reason="no LLM in this run")
             continue
         prompt = build_prompt(cfg, mutant, test_source)
-        key = _cache_key(cfg, mutant, prompt)
+        key = _cache_key(cfg, mutant, test_source, prompt)
         cached = None if fresh else cache.get(key)
         if cached:
             results[mutant.name] = _from_answer(mutant, cached, "cache")
@@ -285,7 +304,7 @@ def triage_all(
             answer = llm.structured(model=cfg.triage_model, system=SYSTEM, user=prompt, name="triage", schema=SCHEMA)
         except Exception as exc:
             status = getattr(exc, "status_code", None)
-            if isinstance(exc, CodexError) or status in {401, 403, 404} or (status == 429 and any(
+            if isinstance(exc, ProviderError) or status in {401, 403, 404} or (status == 429 and any(
                 word in str(exc).lower() for word in ("credit", "insufficient_quota")
             )):
                 stopped.set()
@@ -294,9 +313,9 @@ def triage_all(
 
     size = getattr(llm, "batch_size", 1)
     batches = []
-    for _, items in groupby(pending, key=lambda item: item[0].mangled_function):
-        ordered = sorted(items, key=lambda item: item[0].number)
-        batches.extend(batched(ordered, size))
+    pending_sorted = sorted(pending, key=lambda item: (item[0].mangled_function, item[0].number))
+    for _, items in groupby(pending_sorted, key=lambda item: item[0].mangled_function):
+        batches.extend(batched(list(items), size))
     workers = min(cfg.triage_workers, 2) if size > 1 else cfg.triage_workers
     if pending:
         print(f"Triaging {len(pending)} mutant(s) in {len(batches)} batch(es)...")

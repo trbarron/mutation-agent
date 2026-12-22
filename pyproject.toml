@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "mutation-agent"
 version = "2.0.0"
-description = "Find gaps in Python tests with mutmut and verify tests proposed by Codex"
+description = "Find gaps in Python tests with mutmut and verify tests proposed by Codex, Antigravity (agy), or OpenAI"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

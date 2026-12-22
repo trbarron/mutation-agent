@@ -24,11 +24,16 @@ uv run mutation-agent --limit 10      # write tests, approve each one
 uv run mutation-agent --auto --pr each   # no prompts, one PR per accepted test
 uv run mutation-agent --diff-base origin/main   # only functions this branch changed
 uv run mutation-agent --no-llm --diff-base origin/main   # CI: list open mutants, free
-uv run mutation-agent stats           # score history and PR acceptance rate
+uv run mutation-agent --provider agy --limit 10   # use Antigravity CLI (agy)
+uv run mutation-agent verify pkg.x_f__mutmut_1 tests/test_pkg.py::test_f  # verify an existing test
+uv run mutation-agent install-skill               # install the agy mutation-hardening skill
+uv run mutation-agent stats                       # score history and PR acceptance rate
 ```
 
 Useful options:
 
+- `--provider codex|agy|openai` selects the model provider.
+- `--effort none|low|medium|high|xhigh|max` sets reasoning effort for `--provider agy` (or `AGENTIC_AGY_EFFORT`).
 - `--only 'cat_finder.x_process_detection*'` limits the run to mutants whose names match.
 - `--skip-mutation` reuses the last mutmut results.
 - `--fresh-triage` ignores cached triage answers.
@@ -39,13 +44,22 @@ Useful options:
 
 **Codex is the default.** Install the [Codex CLI](https://developers.openai.com/codex/cli/) and use `codex login` to sign in with ChatGPT. The framework checks `codex login status` and requires ChatGPT authentication. A configured API key alone cannot enable the paid API. Use `--no-llm` for offline runs and CI.
 
-The CLI receives prompts on stdin and returns schema-constrained JSON from an ephemeral, read-only session in a temporary directory. The framework runs the checks itself. Codex uses its default model with user configuration disabled. Pin a supported model with `--triage-model` and `--model` for reproducible comparisons. Codex usage counts toward your plan. Check [usage and limits](https://developers.openai.com/codex/pricing/) before large runs.
-
-Codex triages up to 32 mutations of the same function per request with at most two requests in flight. When a new test passes all checks, the loop rechecks the remaining mutants in that function together. If Codex fails, the command stops with a nonzero exit code and keeps completed triage batches. Once access is restored, rerun the same command without `--skip-mutation` to pick up the current test file and reuse matching cache entries. There is no automatic switch to API billing.
+**Antigravity (`agy`) is supported via `--provider agy`.** Install `agy` and sign in with `agy login`. The framework checks `agy usage` at startup, then runs `agy --output-format json --json-schema <schema> --sandbox --disable-slash-commands` from an isolated temporary directory so the host owns all file edits and test verification. Pin a model from `agy models` with `--triage-model` / `--model` and optionally tune reasoning with `--effort` (or `agy_effort` in `pyproject.toml` / `AGENTIC_AGY_EFFORT`). Like Codex, `agy` batches up to 32 mutations per function with at most two requests in flight and never falls back to API billing.
 
 **The OpenAI API is opt-in.** Install the `mutation-agent[openai]` extra at the same Git revision. Set `OPENAI_API_KEY` in the environment or a local `.env`, then explicitly select `--provider openai`. This uses API billing and defaults to `gpt-5.4-mini`. Compatible endpoints must support model lookup, strict structured outputs and tool calls.
 
-Provider precedence is `--provider`, then `AGENTIC_PROVIDER`, then `provider` under `[tool.mutation_agent]`. Valid choices are `codex` and `openai`. Model flags override `AGENTIC_TRIAGE_MODEL` and `AGENTIC_GENERATE_MODEL`, which override `triage_model` and `generate_model` in that table. The cache distinguishes provider and requested model. Use `--fresh-triage` after a change to the CLI default model.
+Provider precedence is `--provider`, then `AGENTIC_PROVIDER`, then `provider` under `[tool.mutation_agent]`. Valid choices are `codex`, `agy` and `openai`. Model flags override `AGENTIC_TRIAGE_MODEL` and `AGENTIC_GENERATE_MODEL`, which override `triage_model` and `generate_model` in that table. The cache distinguishes provider and requested model. Use `--fresh-triage` after a change to a CLI default model.
+
+## Verify tests from any editor or interactive agent
+
+Use `mutation-agent verify` to run the same deterministic gates (lint, original pass, mutmut kill, independent single-node failure on the mutant, flakiness reruns, and full configured test suite) on a test written in *any* test file:
+
+```bash
+uv run mutation-agent verify <mutant_name> <tests/test_module.py::test_name>
+uv run mutation-agent verify <mutant_name> <tests/test_module.py::test_name> --json --flaky-runs 2
+```
+
+Install the bundled Antigravity skill with `uv run mutation-agent install-skill` (workspace `.agents/skills/`) or `uv run mutation-agent install-skill --global` (`~/.gemini/config/skills/`).
 
 ## What a generated test must pass
 
@@ -106,7 +120,9 @@ verify.py         the gates, and the test-file guard
 lint.py           static checks on a generated test
 edit.py           ast-based insertion of a test
 codex.py          ChatGPT-authenticated Codex CLI provider
-llm.py            provider interface, usage tracking and optional OpenAI API client
+agy.py            Antigravity CLI (agy) provider
+llm.py            provider interface, shared action schema, usage tracking and optional OpenAI API client
+skills/           bundled Antigravity skill (mutation-hardening)
 reporting.py      bug questions, summary, history, PR comment
 github.py         PRs, issues and comments through git worktree + gh
 runlog.py         the per-run directory

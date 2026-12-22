@@ -36,14 +36,39 @@ def parse_file(path: Path) -> tuple[ast.Module, list[str]]:
     return tree, list(lines)
 
 
-def find_function(tree: ast.Module, name: str, class_name: str | None = None) -> FunctionNode | None:
-    body = tree.body
+def _find_functions(tree: ast.Module, name: str, class_name: str | None = None) -> list[FunctionNode]:
+    """All matching defs (handles @property + @x.setter and nested defs/classes)."""
     if class_name:
-        cls = next((n for n in body if isinstance(n, ast.ClassDef) and n.name == class_name), None)
-        if cls is None:
-            return None
-        body = cls.body
-    return next((n for n in body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name), None)
+        parts = class_name.split(".")
+        body = tree.body
+        for part in parts:
+            cls = next((n for n in body if isinstance(n, ast.ClassDef) and n.name == part), None)
+            if cls is None:
+                return []
+            body = cls.body
+        return [n for n in body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name]
+
+    direct = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name]
+    if direct:
+        return direct
+    # Fallback for nested helper functions.
+    nested: list[FunctionNode] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            nested.append(node)
+    return nested
+
+
+def find_function(
+    tree: ast.Module, name: str, class_name: str | None = None, *, mut_fn: FunctionNode | None = None
+) -> FunctionNode | None:
+    matches = _find_functions(tree, name, class_name)
+    if not matches:
+        return None
+    if len(matches) == 1 or mut_fn is None:
+        return matches[0]
+    # Disambiguate duplicate names (e.g. @property getter vs setter) by smallest AST diff.
+    return min(matches, key=lambda candidate: len(list(changed_nodes(candidate, mut_fn))))
 
 
 def node_start(node: ast.AST) -> int:
@@ -57,9 +82,11 @@ def numbered(lines: list[str], start: int, end: int) -> str:
     return "\n".join(f"{i:4d}| {lines[i - 1]}" for i in range(start, min(end, len(lines)) + 1))
 
 
-def original_function(cfg: Config, mutant: Mutant) -> tuple[FunctionNode, list[str]]:
+def original_function(cfg: Config, mutant: Mutant, *, mut_fn: FunctionNode | None = None) -> tuple[FunctionNode, list[str]]:
     tree, lines = parse_file(cfg.root / mutant.source_file)
-    node = find_function(tree, mutant.function, mutant.class_name)
+    if mut_fn is None:
+        mut_fn = mutant_function(cfg, mutant)
+    node = find_function(tree, mutant.function, mutant.class_name, mut_fn=mut_fn)
     if node is None:
         raise LookupError(f"{mutant.qualname} not found in {mutant.source_file}")
     return node, lines
@@ -233,16 +260,94 @@ def module_level_tests(test_source: str) -> list[str]:
     return [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")]
 
 
-def extract_tests(test_source: str, node_ids: list[str], limit: int = 3, max_lines: int = 40) -> list[str]:
-    """Source of up to ``limit`` tests named by pytest node ids, shortest first."""
-    tree = ast.parse(test_source)
-    lines = test_source.splitlines()
+def _is_fixture(node: ast.AST) -> bool:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Name) and target.id == "fixture":
+            return True
+        if isinstance(target, ast.Attribute) and target.attr == "fixture":
+            return True
+    return False
+
+
+def extract_fixtures(cfg: Config, test_source: str, max_lines: int = 45) -> str:
+    """Pytest fixtures from the target test file and nearby conftest.py files."""
+    sources: list[tuple[str, str]] = []
+    if cfg.test_file:
+        test_path = cfg.test_path.resolve()
+        root = cfg.root.resolve()
+        # Walk from test_file's directory up to repo root for conftest.py files.
+        cur = test_path.parent
+        conftests: list[Path] = []
+        while True:
+            cand = cur / "conftest.py"
+            if cand.exists() and cand.resolve() != test_path:
+                conftests.append(cand)
+            if cur == root or root not in cur.parents:
+                break
+            cur = cur.parent
+        for cand in reversed(conftests):
+            sources.append((str(cand.relative_to(root)), cand.read_text()))
+        sources.append((cfg.test_file, test_source))
+
+    blocks: list[str] = []
+    used_lines = 0
+    for label, src in sources:
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        lines = src.splitlines()
+        file_blocks = []
+        for node in tree.body:
+            if _is_fixture(node):
+                body = lines[node_start(node) - 1 : node.end_lineno]
+                if len(body) > 15:
+                    body = body[:15] + ["    # ... (truncated)"]
+                if used_lines + len(body) > max_lines:
+                    break
+                file_blocks.append("\n".join(body))
+                used_lines += len(body)
+        if file_blocks:
+            blocks.append(f"# From {label}\n" + "\n\n".join(file_blocks))
+    return "\n\n".join(blocks)
+
+
+def extract_tests(
+    test_source: str,
+    node_ids: list[str],
+    limit: int = 3,
+    max_lines: int = 40,
+    *,
+    root: Path | None = None,
+) -> list[str]:
+    """Source of up to ``limit`` tests named by pytest node ids, shortest first.
+
+    When ``root`` is given, reads each node ID's actual test file so covering tests
+    from other test modules are included too.
+    """
+    default_tree = ast.parse(test_source) if test_source else None
+    default_lines = test_source.splitlines() if test_source else []
     found = []
     for node_id in node_ids:
-        parts = [re.sub(r"\[.*\]$", "", p) for p in node_id.split("::")[1:]]
+        raw_parts = node_id.split("::")
+        file_part = raw_parts[0]
+        parts = [re.sub(r"\[.*\]$", "", p) for p in raw_parts[1:]]
         if not parts:
             continue
         cls_name, fn_name = (parts[0], parts[-1]) if len(parts) > 1 else (None, parts[0])
+        tree, lines = default_tree, default_lines
+        if root is not None and file_part:
+            cand = root / file_part
+            if cand.exists() and cand.is_file():
+                try:
+                    tree, lines = parse_file(cand)
+                except SyntaxError:
+                    continue
+        if tree is None:
+            continue
         fn = find_function(tree, fn_name, cls_name)
         if fn is None:
             continue
@@ -258,6 +363,25 @@ def extract_tests(test_source: str, node_ids: list[str], limit: int = 3, max_lin
         if len(out) >= limit:
             break
     return out
+
+
+def extract_test_node(root: Path, node_id: str) -> tuple[str, str, str | None]:
+    """Extract ``(test_code, file_rel, class_name)`` for an existing pytest node ID."""
+    raw_parts = node_id.split("::")
+    if len(raw_parts) < 2:
+        raise ValueError(f"Expected pytest node ID like tests/test_x.py::test_fn, got {node_id!r}")
+    file_rel = raw_parts[0]
+    parts = [re.sub(r"\[.*\]$", "", p) for p in raw_parts[1:]]
+    cls_name, fn_name = (parts[0], parts[-1]) if len(parts) > 1 else (None, parts[0])
+    path = root / file_rel
+    if not path.exists():
+        raise FileNotFoundError(f"Test file not found: {file_rel}")
+    tree, lines = parse_file(path)
+    fn = find_function(tree, fn_name, cls_name)
+    if fn is None:
+        raise LookupError(f"Test {node_id!r} not found in {file_rel}")
+    code = "\n".join(lines[node_start(fn) - 1 : fn.end_lineno]) + "\n"
+    return code, file_rel, cls_name
 
 
 # --- diff mode -------------------------------------------------------------
@@ -323,10 +447,21 @@ def changed_functions(cfg: Config, base_ref: str) -> dict[str, set[str]]:
     return out
 
 
-def guess_module(source_file: str) -> str:
-    """The module name mutmut gives a source file (``src/`` layouts drop ``src``)."""
+def guess_module(source_file: str, source_paths: list[str] | None = None) -> str:
+    """The module name mutmut gives a source file (strips ``src/``, ``source/``, or parent layout roots)."""
     rel = source_file.removesuffix(".py").removesuffix("/__init__")
-    return rel.removeprefix("src/").replace("/", ".")
+    for prefix in ("src/", "source/"):
+        if rel.startswith(prefix):
+            rel = rel.removeprefix(prefix)
+            return rel.replace("/", ".")
+    for sp in source_paths or ():
+        sp_clean = sp.rstrip("/")
+        if not sp_clean.endswith(".py") and "/" in sp_clean:
+            parent = sp_clean.rsplit("/", 1)[0] + "/"
+            if rel.startswith(parent):
+                rel = rel.removeprefix(parent)
+                break
+    return rel.replace("/", ".")
 
 
 def read(path: Path) -> str:

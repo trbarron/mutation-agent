@@ -80,7 +80,43 @@ def _expected_exceptions(fn: ast.AST) -> set[str]:
     return out
 
 
-def lint_test(code: str, function: str, class_name: str | None, max_lines: int = 60) -> list[str]:
+def _is_print_name(name: str) -> bool:
+    """True for identifiers that refer to print/stdout capture, not words like fingerprint."""
+    lower = name.lower()
+    if lower in {"print", "capsys", "capfd", "capsysbinary", "capfdbinary", "readouterr"}:
+        return True
+    parts = [p for p in lower.split("_") if p]
+    return "print" in parts
+
+
+def _assertion_checks_print(node: ast.AST) -> bool:
+    return any(_is_print_name(name) for name in _names_used(node))
+
+
+def _patches_target(target: str, function: str, class_name: str | None, module: str | None) -> bool:
+    """True when ``target`` patches the mutated function/method itself, not an unrelated dependency."""
+    if class_name:
+        return target == f"{class_name}.{function}" or target.endswith(f".{class_name}.{function}")
+    if module:
+        short_mod = module.rsplit(".", 1)[-1]
+        return (
+            target == function
+            or target == f"{module}.{function}"
+            or target.endswith(f".{short_mod}.{function}")
+            or target == f"{short_mod}.{function}"
+        )
+    return target.rsplit(".", 1)[-1] == function
+
+
+def lint_test(
+    code: str,
+    function: str,
+    class_name: str | None,
+    max_lines: int = 60,
+    *,
+    module: str | None = None,
+    allow_crash_errors: set[str] | None = None,
+) -> list[str]:
     """Problems with a generated test, or an empty list if it may be run.
 
     ``function`` and ``class_name`` name the code the mutant changed.
@@ -110,8 +146,7 @@ def lint_test(code: str, function: str, class_name: str | None, max_lines: int =
         problems.append(f"The test never refers to {what}, the code the mutant changed. Call it directly.")
 
     for target in _patch_targets(fn):
-        leaf = target.rsplit(".", 1)[-1]
-        if leaf == function or (class_name and target.endswith(f"{class_name}.{function}")):
+        if _patches_target(target, function, class_name, module):
             problems.append(
                 f"The test patches {target}, the code under test. Patch its dependencies, not the function itself."
             )
@@ -119,7 +154,8 @@ def lint_test(code: str, function: str, class_name: str | None, max_lines: int =
     if "inspect" in used and {"getsource", "getsourcelines"} & used:
         problems.append("Do not inspect source code. Test behavior by calling the code.")
 
-    crashes = _expected_exceptions(fn) & CRASH_ERRORS
+    disallowed = CRASH_ERRORS - set(allow_crash_errors or ())
+    crashes = _expected_exceptions(fn) & disallowed
     if crashes:
         problems.append(
             f"The test expects {', '.join(sorted(crashes))}, which means the original code crashes on this input. "
@@ -127,7 +163,7 @@ def lint_test(code: str, function: str, class_name: str | None, max_lines: int =
         )
 
     assertions = [node for node in ast.walk(fn) if _is_assertion(node)]
-    if assertions and all("print" in ast.unparse(node) for node in assertions):
+    if assertions and all(_assertion_checks_print(node) for node in assertions):
         problems.append("Every assertion checks printed output. Assert on return values or side effects instead.")
 
     return problems
