@@ -1,90 +1,113 @@
 # Mutation Agent
 
-Find gaps in a Python test suite with `mutmut`, triage survivors into ignore / write test / possible bug, and verify every new test against the original code and one specific mutation. Works offline (`--no-llm`), automated with **Codex CLI**, **Antigravity CLI (`agy`)**, or the **OpenAI API**, or interactively from an `agy` session via `mutation-agent verify` and the bundled `mutation-hardening` skill. Run locally on macOS or Linux with Python 3.12+ and pytest.
+Find the gaps in a Python test suite, then fill them with tests that are proven to work.
 
-## Install in another project
+Mutation Agent uses [mutmut](https://github.com/boxed/mutmut) to make small changes ("mutants") to your code and run your tests against each one. A mutant that no test catches is a gap:
 
-Install the tool **in your project's development environment** so pytest can import your application and dependencies. Choose a reviewed commit from this repository and replace `<commit>` below with its full SHA.
+```text
+2 mutant(s) the tests still miss:
+
+- src/age_gate/rules.py:3 `allowed` → `return age > 18`
+- src/age_gate/rules.py:3 `allowed` → `return age >= 19`
+```
+
+You can stop there: the report needs no model or API key. Or let a model sort each gap into one of three outcomes:
+
+| Outcome | Meaning | What happens |
+|---|---|---|
+| `ignore` | The change makes no difference worth testing. | Nothing. |
+| `write_test` | The change breaks behavior that the tests miss. | The model writes a test. It must pass on your code and fail on the mutant. |
+| `report_bug` | The mutant looks *better* than your code. | You are asked whether the current behavior is intended. |
+
+## Quick start
+
+You need macOS or Linux, Python 3.12+, [uv](https://docs.astral.sh/uv/) and a passing pytest suite.
+
+**1. Install it in the project you want to test.** Pin a full commit SHA from this repository:
 
 ```bash
 uv add --dev "mutation-agent @ git+https://github.com/trbarron/mutation-agent.git@<commit>"
 ```
 
-Merge these settings into your project's `pyproject.toml`. Adjust both paths. The test file must already exist and be part of the mutation test selection.
+**2. Add the settings to that project's `pyproject.toml`.**
 
 ```toml
 [tool.mutmut]
-source_paths = ["src/mypkg"]
-pytest_add_cli_args_test_selection = ["tests/"]
+source_paths = ["src/mypkg"]                      # code to mutate
+pytest_add_cli_args_test_selection = ["tests/"]   # tests to run
 on_dependency_change = "rerun"
 
 [tool.mutation_agent]
-test_file = "tests/test_core.py"
-base_branch = "main"
+test_file = "tests/test_core.py"                  # existing file that new tests go into
 ```
 
-Add `mutants/` and `.mutation_agent_cache/` to `.gitignore`. Set pytest's `testpaths` to your test directory so it skips generated copies. Commit the configuration and lockfile. Run from the project's root.
+Set pytest's `testpaths` to your test directory, and add `mutants/` and `.mutation_agent_cache/` to `.gitignore`.
+
+**3. Measure.**
 
 ```bash
-uv run --locked pytest -q
-uv run --locked mutation-agent --no-llm
-uv run --locked mutation-agent --no-llm --diff-base origin/main
+uv run mutation-agent --no-llm                           # everything
+uv run mutation-agent --no-llm --diff-base origin/main   # only functions you changed
 ```
 
-Inspect the report under `.mutation_agent_cache/runs/`. A survivor can be a missing test, an equivalent change or a sign that the current code is wrong. The [playbook](docs/PLAYBOOK.md) explains how to tell them apart and includes a case study from Cat Finder.
+Reports are saved in `.mutation_agent_cache/runs/<id>/`. Start with `comment.md`.
 
-## Propose tests with Codex or Antigravity (`agy`)
+To try it on a tiny project first, follow the [age gate example](examples/age_gate/README.md).
 
-**Codex (default):** Install the Codex CLI and sign in through ChatGPT with `codex login`.
+## Write tests with a model
 
-**Antigravity (`agy`):** Install `agy` and sign in with `agy login`, then pass `--provider agy` (or set `provider = "agy"` in `[tool.mutation_agent]`).
+> [!WARNING]
+> Generated tests run **before** you approve them, and nothing sandboxes them. Use a disposable environment without production credentials. The provider receives parts of your source, tests and failure output, so only use code you may share.
 
-Use only code you can share with the provider. The CLI receives selected code, tests and failure output. Generated tests execute **before** you approve keeping them. Run this step in a disposable environment with restricted access to the network, files and credentials.
+Choose a provider:
+
+| Provider | Setup | Billing |
+|---|---|---|
+| Codex (default) | Install the [Codex CLI](https://developers.openai.com/codex/cli/) and run `codex login`. | Your ChatGPT plan |
+| Antigravity | Install `agy`, run `agy login` and pass `--provider agy`. | Your Antigravity plan |
+| OpenAI API | [Install the extra](docs/REFERENCE.md#openai-api-opt-in-metered), set `OPENAI_API_KEY` and pass `--provider openai`. | Metered |
+
+Then:
 
 ```bash
-# With Codex (default)
-codex login status
-uv run --locked mutation-agent --dry-run --limit 10
-uv run --locked mutation-agent --limit 10
-
-# With Antigravity CLI (agy)
-agy usage
-uv run --locked mutation-agent --provider agy --effort low --dry-run --limit 10
-uv run --locked mutation-agent --provider agy --limit 10
+uv run mutation-agent --dry-run --limit 10       # sort the gaps, write nothing
+uv run mutation-agent --limit 10                 # write tests, approve each one
+uv run mutation-agent --auto --pr each           # no prompts, one PR per test
 ```
 
-Both CLI providers use your plan allowance with no automatic API fallback. To opt in to API billing, install the `openai` extra and select `--provider openai`. See the [CLI reference](docs/REFERENCE.md) for model selection, quality checks and optional GitHub actions.
+Accepted tests are added to `test_file` for you to review and commit, unless you pass `--pr`. The Codex and Antigravity providers never fall back to a paid API.
 
-## Drive mutation testing interactively with `agy`
+## Check a test you wrote
 
-For multi-file repositories or code that benefits from refactoring before testing, you can let an interactive `agy` session read the whole repository, write tests in the right files, and verify each test deterministically with `mutation-agent verify`:
+`verify` runs the same checks on any test, in any test file:
 
 ```bash
-uv run --locked mutation-agent install-skill          # installs .agents/skills/mutation-hardening/SKILL.md
-# or install once for all repositories:
-uv run --locked mutation-agent install-skill --global
+uv run mutation-agent verify <mutant_name> tests/test_file.py::test_name
 ```
 
-Then ask `agy` to harden your tests (or harden changed functions on your branch). It runs `mutation-agent --no-llm`, triages survivors, writes tests in the appropriate test modules, and validates each one with:
+To have an interactive `agy` session find gaps, write tests across your repository and verify them, install the bundled skill:
 
 ```bash
-uv run --locked mutation-agent verify <mutant_name> <tests/test_file.py::test_name>
+uv run mutation-agent install-skill            # this repository
+uv run mutation-agent install-skill --global   # all repositories
 ```
 
-## Verify the installation
+## Run it in CI
 
-[Run the age threshold example](examples/age_gate/README.md) to check the full offline measurement on a small project. It starts with two passing tests and two surviving mutations. A single boundary test should kill both. The [consumer workflow](examples/mutations.yml) runs changed-function checks without model credentials.
+Copy [`examples/mutations.yml`](examples/mutations.yml) into `.github/workflows/`. It reports gaps in the functions each pull request changes and needs no model credentials.
 
-## Upgrading from 0.1
+## Documentation
 
-Version 2 replaces the previous CLI and removes Mutahunter. Move source paths, the target test file and the base branch into the configuration above. Run from the target project's root. Use `--fresh-triage` to ignore cached decisions. `--auto` keeps verified tests locally. Publishing requires `--pr each` or `--pr batch`. The `python -m mutation_agent` entry point remains available.
+- [Playbook](docs/PLAYBOOK.md): bring mutation testing to a repository, step by step
+- [Reference](docs/REFERENCE.md): options, settings, providers, checks and output files
+- [Case study](docs/CASE_STUDY.md): taking a Raspberry Pi project from 43.5% to 98.1%
 
-## Develop this package
+## Development
 
 ```bash
 uv sync --locked
-uv run --locked pytest -q
+uv run pytest -q
 uv build --wheel
 ```
 
-The tests run real mutmut against disposable Git projects. Model calls and GitHub publishing are simulated. No API keys or GitHub account are required. Update the package in one place, then upgrade each consuming repository by changing its pinned revision and reviewing its lockfile and offline score.
+The tests run real mutmut on disposable Git projects. Model calls and GitHub publishing are faked, so you need no API key or GitHub account.

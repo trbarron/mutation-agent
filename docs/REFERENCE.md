@@ -1,137 +1,212 @@
-# Mutation Agent CLI
+# Reference
 
-Find changes that the test suite misses. Run offline to review the gaps, or use a model to propose tests and flag possible bugs.
+- [Commands](#commands)
+- [Settings](#settings)
+- [Providers](#providers)
+- [Checks on tests](#checks-on-tests)
+- [Safety](#safety)
+- [Output files](#output-files)
+- [Upgrading from 0.1](#upgrading-from-01)
+- [Code layout](#code-layout)
 
-mutmut makes small changes ("mutants") to the code and runs the tests against each one. A mutant that no test catches is "open". When triage is enabled, rules and the selected model classify open mutants into three groups:
+## Commands
 
-| Outcome | Meaning | What happens |
+```bash
+uv run mutation-agent [run] [options]   # mutate, triage and write tests (the default)
+uv run mutation-agent verify <mutant_name> <test_file.py::test_name>   # check an existing test
+uv run mutation-agent stats             # score history and PR acceptance rate
+uv run mutation-agent install-skill     # install the Antigravity skill
+```
+
+`python -m mutation_agent` works too.
+
+### `run`
+
+**Choose what to test**
+
+| Option | Effect |
+|---|---|
+| `--diff-base REF` | Only functions changed since the merge base with `REF`, including uncommitted edits to tracked files. |
+| `--only GLOB` | Only mutants whose name matches, such as `'cat_finder.x_process_detection*'`. |
+| `--limit N` | At most `N` open mutants. With a model, mutants that the built-in rules ignore don't count. |
+| `--skip-mutation` | Reuse the last mutmut results. |
+
+**Choose how far to go**
+
+| Option | Effect |
+|---|---|
+| `--no-llm` | Report open mutants without a model. |
+| `--dry-run` | Mutate and triage, but write no tests. |
+| `--auto` | Keep every test that passes the checks, without asking. |
+| `--max-attempts N` | Tries allowed per mutant. Overrides `max_attempts`. |
+| `--no-final-score` | Skip the last full mutmut run. |
+| `--max-children N` | Number of parallel mutmut workers. |
+
+**Choose the model**
+
+| Option | Effect |
+|---|---|
+| `--provider codex\|agy\|openai` | See [Providers](#providers). |
+| `--triage-model NAME` | Model for triage. |
+| `--model NAME` | Model for writing tests. |
+| `--effort LEVEL` | Reasoning effort for `agy`: `none`, `low`, `medium`, `high`, `xhigh` or `max`. |
+| `--fresh-triage` | Ignore cached triage answers. |
+
+**Publish to GitHub** (requires the `gh` CLI)
+
+| Option | Effect |
+|---|---|
+| `--pr each\|batch` | Open one PR per accepted test, or one for the whole run. Can't be combined with `--diff-base`. |
+| `--keep-tests` | With `--pr`, also keep the tests in your checkout. |
+| `--file-issues` | Open an issue for each possible bug. |
+| `--comment-pr N` | Post the summary and questions as a new comment on PR `N`. |
+
+### `verify`
+
+Runs the [checks](#checks-on-tests) on a test that already exists, in any test file. It exits with 0 if the test passes them all.
+
+| Option | Effect |
+|---|---|
+| `--flaky-runs N` | Extra passes required on the original code. Overrides `flaky_runs`. |
+| `--no-lint` | Skip the lint check. |
+| `--no-suite` | Skip the full test suite. |
+| `--json` | Print the result as JSON. |
+
+### `install-skill`
+
+Installs the `mutation-hardening` skill, which guides an interactive `agy` session through finding gaps, writing tests and running `verify`.
+
+| Option | Installs into |
+|---|---|
+| none | `.agents/skills/mutation-hardening/` in the current directory |
+| `--global` | `~/.gemini/config/skills/mutation-hardening/` |
+| `--dest DIR` | `DIR` |
+
+## Settings
+
+Settings live under `[tool.mutation_agent]` in `pyproject.toml`. `source_paths` is always required, here or in `[tool.mutmut]`. `test_file` is required unless you use `--no-llm`.
+
+| Setting | Default | Meaning |
 |---|---|---|
-| `ignore` | The mutant can't change behavior, or it only changes message text. | Nothing. |
-| `write_test` | The change appears to break behavior that the tests miss. | A tool-using LLM loop writes a test and must get it through every gate. |
-| `report_bug` | The mutant is *safer* than the current code (for example, the current code crashes and the mutant doesn't). | A test that killed this mutant would lock the bug in, so a person is asked: "is this intended?" |
+| `test_file` | | The existing file that new tests are added to. |
+| `source_paths` | from `[tool.mutmut]` | Code to mutate. |
+| `test_paths` | mutmut's test selection, then `test_file` | Tests to run as the full suite. |
+| `base_branch` | `"main"` | Branch that PRs target. |
+| `hints_file` | none | Notes about your project to include in prompts. |
+| `provider` | `"codex"` | `"codex"`, `"agy"` or `"openai"`. |
+| `triage_model`, `generate_model` | provider's default | Models for each stage. |
+| `agy_effort` | `agy`'s default | Reasoning effort for `agy`. |
+| `max_attempts` | `5` | Tries allowed per mutant. |
+| `flaky_runs` | `3` | Extra passes required on the original code. |
+| `max_test_lines` | `60` | Longest test accepted, in non-blank lines. |
+| `allow_crash_errors` | `[]` | Built-in exceptions that tests may expect, such as `["KeyError"]`, if they are part of your contract. |
+| `triage_workers` | `5` | Parallel triage requests. Codex and `agy` use at most 2. |
+| `pytest_timeout` | `300` | Seconds allowed per pytest run. |
+| `pr_label` | `"agentic-test"` | Label for PRs. `stats` counts PRs by this label. |
+| `issue_label` | `"agentic-bug-report"` | Label for issues. |
 
-To bring this to another repository, see [PLAYBOOK.md](PLAYBOOK.md).
+These environment variables override the file. Command-line options override both.
 
-## Run it
+| Variable | Same as |
+|---|---|
+| `AGENTIC_PROVIDER` | `--provider` |
+| `AGENTIC_TRIAGE_MODEL` | `--triage-model` |
+| `AGENTIC_GENERATE_MODEL` | `--model` |
+| `AGENTIC_AGY_EFFORT` | `--effort` |
+| `AGENTIC_COMMENT_PR` | `--comment-pr`, only with `--diff-base` |
 
-```bash
-uv sync --locked
-uv run mutation-agent --no-llm       # full offline baseline
-codex login status                              # sign in with ChatGPT via codex login if needed
+## Providers
 
-uv run mutation-agent --dry-run       # mutate and triage only, change nothing
-uv run mutation-agent --limit 10      # write tests, approve each one
-uv run mutation-agent --auto --pr each   # no prompts, one PR per accepted test
-uv run mutation-agent --diff-base origin/main   # only functions this branch changed
-uv run mutation-agent --no-llm --diff-base origin/main   # CI: list open mutants, free
-uv run mutation-agent --provider agy --limit 10   # use Antigravity CLI (agy)
-uv run mutation-agent verify pkg.x_f__mutmut_1 tests/test_pkg.py::test_f  # verify an existing test
-uv run mutation-agent install-skill               # install the agy mutation-hardening skill
-uv run mutation-agent stats                       # score history and PR acceptance rate
-```
+### Codex (default)
 
-Useful options:
+Install the [Codex CLI](https://developers.openai.com/codex/cli/) and sign in to ChatGPT with `codex login`. An API key alone is not accepted, so a run can't start API billing by accident. Usage counts toward your plan; check the [limits](https://developers.openai.com/codex/pricing/) before a large run.
 
-- `--provider codex|agy|openai` selects the model provider.
-- `--effort none|low|medium|high|xhigh|max` sets reasoning effort for `--provider agy` (or `AGENTIC_AGY_EFFORT`).
-- `--only 'cat_finder.x_process_detection*'` limits the run to mutants whose names match.
-- `--skip-mutation` reuses the last mutmut results.
-- `--fresh-triage` ignores cached triage answers.
-- `--file-issues` opens a GitHub issue for each possible bug.
-- `--comment-pr N` posts the summary and questions on PR N.
+Each request runs in an ephemeral, read-only session with your Codex user configuration disabled.
 
-## Choose a provider
+### Antigravity
 
-**Codex is the default.** Install the [Codex CLI](https://developers.openai.com/codex/cli/) and use `codex login` to sign in with ChatGPT. The framework checks `codex login status` and requires ChatGPT authentication. A configured API key alone cannot enable the paid API. Use `--no-llm` for offline runs and CI.
+Install `agy`, sign in with `agy login` and pass `--provider agy`. Mutation Agent runs `agy usage` at startup to check that you are signed in. Each request runs with `--sandbox` and slash commands disabled. Run `agy models` to list models, and use `--effort` to tune reasoning.
 
-**Antigravity (`agy`) is supported via `--provider agy`.** Install `agy` and sign in with `agy login`. The framework checks `agy usage` at startup, then runs `agy --output-format json --json-schema <schema> --sandbox --disable-slash-commands` from an isolated temporary directory so the host owns all file edits and test verification. Pin a model from `agy models` with `--triage-model` / `--model` and optionally tune reasoning with `--effort` (or `agy_effort` in `pyproject.toml` / `AGENTIC_AGY_EFFORT`). Like Codex, `agy` batches up to 32 mutations per function with at most two requests in flight and never falls back to API billing.
+### Codex and Antigravity runs
 
-**The OpenAI API is opt-in.** Install the `mutation-agent[openai]` extra at the same Git revision. Set `OPENAI_API_KEY` in the environment or a local `.env`, then explicitly select `--provider openai`. This uses API billing and defaults to `gpt-5.4-mini`. Compatible endpoints must support model lookup, strict structured outputs and tool calls.
+- The CLI runs in a temporary directory and returns JSON. Mutation Agent edits files and runs the checks itself.
+- Triage sends up to 32 mutants of one function per request, with at most two requests at a time.
+- If the provider fails, the run stops with a nonzero exit code and keeps the triage batches it completed. Rerun the same command without `--skip-mutation` to continue from the cache. It never switches to API billing.
+- Pin models with `--triage-model` and `--model` when you need comparable runs. After a CLI's default model changes, use `--fresh-triage`.
 
-Provider precedence is `--provider`, then `AGENTIC_PROVIDER`, then `provider` under `[tool.mutation_agent]`. Valid choices are `codex`, `agy` and `openai`. Model flags override `AGENTIC_TRIAGE_MODEL` and `AGENTIC_GENERATE_MODEL`, which override `triage_model` and `generate_model` in that table. The cache distinguishes provider and requested model. Use `--fresh-triage` after a change to a CLI default model.
+### OpenAI API (opt-in, metered)
 
-## Verify tests from any editor or interactive agent
+Install the `openai` extra by using `mutation-agent[openai]` in the install command. Set `OPENAI_API_KEY` in the environment or a local `.env`, then pass `--provider openai`. The default model is `gpt-5.4-mini`.
 
-Use `mutation-agent verify` to run the same deterministic gates (lint, original pass, mutmut kill, independent single-node failure on the mutant, flakiness reruns, and full configured test suite) on a test written in *any* test file:
+To use a compatible endpoint, set `OPENAI_BASE_URL`. It must support model lookup, strict structured outputs and tool calls.
 
-```bash
-uv run mutation-agent verify <mutant_name> <tests/test_module.py::test_name>
-uv run mutation-agent verify <mutant_name> <tests/test_module.py::test_name> --json --flaky-runs 2
-```
+## Checks on tests
 
-Install the bundled Antigravity skill with `uv run mutation-agent install-skill` (workspace `.agents/skills/`) or `uv run mutation-agent install-skill --global` (`~/.gemini/config/skills/`).
+Every generated test must pass these checks, in this order. The first failure goes back to the model with the real pytest output, and the model tries again, reports a bug or gives up. `verify` runs the same checks except insertion.
 
-## What a generated test must pass
+1. **Lint.** The test:
+   - has at least one assertion, and not only on printed output
+   - refers to the mutated function without patching it
+   - does not inspect source code
+   - does not expect a crash, such as `IndexError` or `TypeError`, unless `allow_crash_errors` permits it
+   - is no longer than `max_test_lines`
+2. **Insertion.** It fits into the test file under a new name, at module level or in an existing class.
+3. **Original code.** It passes.
+4. **Mutant.** mutmut reports a kill, and the new test fails on its own against the mutant. A skip, setup error, timeout or process crash does not count.
+5. **Flakiness.** It passes `flaky_runs` more times on the original code.
+6. **Test suite.** The full configured suite still passes.
 
-The LLM calls `try_test`. That tool runs these gates, cheapest first, and returns the first failure together with the real pytest output:
-
-1. **Lint** (`lint.py`):
-   - at least one assertion
-   - refers to the mutated function
-   - doesn't patch the function under test
-   - no source inspection
-   - doesn't expect a crash (`IndexError`, `TypeError` and similar)
-   - not only print assertions
-   - at most `max_test_lines` lines
-2. **Inserts cleanly** (`edit.py`, using `ast`): uses a new name at module level or in an existing test class. Methods must take `self`.
-3. **Passes on the original code.**
-4. **Fails on the mutant.** mutmut must report a kill and the exact pytest node must independently fail inside the mutated copy. A skip, setup error, timeout or process crash fails verification.
-5. **Not flaky:** passes `flaky_runs` more times on the original.
-6. **The whole test file still passes.**
-
-The model keeps the whole conversation, so each new attempt sees what went wrong. It can also stop with `report_bug` or `give_up`. In interactive mode you approve each test only after it has passed every gate.
+You are only asked to approve tests that pass every check.
 
 ## Safety
 
-- **Generated code runs before approval.** Use an isolated, disposable environment. The lint checks and file guard do not sandbox Python. Keep production credentials and devices out of reach. The model receives source snippets, test context and failure output.
-- mutmut keeps mutated source in `mutants/` and switches between variants at runtime. The framework never calls `mutmut apply`.
-- **The test file is snapshotted before each mutant.** It is restored on any failure, including Ctrl-C, unless a test is accepted.
-- **PRs are built in a temporary `git worktree` of `origin/<base>`.** Your checkout is never stashed, switched or committed to.
-- With `--pr`, accepted tests are removed from your working copy after their PRs are opened, unless you pass `--keep-tests`. If publishing fails, accepted tests stay in the checkout for recovery.
+- **Generated code runs before approval and is not sandboxed.** Use a disposable environment and keep production credentials and devices out of reach.
+- **Your source is never mutated in place.** mutmut works on copies in `mutants/`.
+- **The test file is restored** after any failure, including Ctrl-C, unless a test is accepted. Other side effects of generated code cannot be undone.
+- **Credentials are withheld.** Common OpenAI, Google, AWS and GitHub credentials are removed from the environment of pytest, mutmut and the provider CLIs. Credential files and other variables are still reachable.
+- **PRs are built in a temporary Git worktree** of `origin/<base_branch>`. Your checkout is never stashed, switched or committed to.
+- **With `--pr`, accepted tests are removed from your checkout** once their PRs are open, unless you pass `--keep-tests`. If publishing fails, they stay.
 
-## Output
+## Output files
 
-Each run writes `.mutation_agent_cache/runs/<id>/`:
+Each run writes to `.mutation_agent_cache/runs/<id>/`. A diff with nothing to test stops after `comment.md`.
 
 | File | Contents |
 |---|---|
-| `events.jsonl` | Every prompt, answer, tool call and gate result. |
-| `triage.json` | The verdict for each open mutant. |
-| `comment.md` | Summary for a PR or CI job. A diff with no targets writes only this report. |
-| `bug_reports.md` | The "is this intended?" questions. |
-| `accepted_tests.py` | The new tests. |
-| `outcomes.json` | The result of each test-writing attempt. |
+| `comment.md` | Readable report for a PR or CI job. |
 | `summary.txt` | Scores before and after, counts, and token use per model. |
+| `bug_reports.md` | The "is this intended?" questions. |
+| `triage.json` | The verdict for each open mutant. |
+| `accepted_tests.py` | The new tests. |
+| `outcomes.json` | The result of each attempt to write a test. |
+| `events.jsonl` | Log of prompts, answers, tool calls and check results. |
 | `mutmut.log` | mutmut's own output. |
 
-`.mutation_agent_cache/history.jsonl` gets one line per run, and `stats` reads it. `triage_cache.json` stores triage answers, keyed by the provider, requested model and prompt content.
+Two files are shared between runs: `history.jsonl`, which `stats` reads, and `triage_cache.json`, which reuses a verdict while the provider, model, code, covering tests and hints stay the same.
 
-## Modules
+## Upgrading from 0.1
 
-```
-cli.py            argument parsing; run / stats
-pipeline.py       the loop: mutate -> triage -> generate -> report -> PRs
-config.py         [tool.mutation_agent] settings
-mutation.py       mutmut 3 wrapper: run, results, show, stats
-source_context.py ast helpers: function source, real line numbers, the cosmetic rule, diff mode
-triage.py         rule + LLM triage, schema, cache, verdict consistency check
-generator.py      the tool-using loop (try_test / report_bug / give_up)
-verify.py         the gates, and the test-file guard
-lint.py           static checks on a generated test
-edit.py           ast-based insertion of a test
-codex.py          ChatGPT-authenticated Codex CLI provider
-agy.py            Antigravity CLI (agy) provider
-llm.py            provider interface, shared action schema, usage tracking and optional OpenAI API client
-skills/           bundled Antigravity skill (mutation-hardening)
-reporting.py      bug questions, summary, history, PR comment
-github.py         PRs, issues and comments through git worktree + gh
-runlog.py         the per-run directory
-examples/         sample project, hints and consumer workflow
-tests/            unit tests, and integration tests that run real mutmut
-```
+Version 2 replaces the previous CLI and removes Mutahunter.
 
-Run the package's own tests with `uv run pytest tests`. These tests use a scripted fake LLM, so they need no API key.
+- Move the source paths, test file and base branch into the [settings](#settings).
+- Run from the root of the project you are testing.
+- `--auto` now keeps verified tests locally. To publish them, add `--pr each` or `--pr batch`.
 
-## Background
+## Code layout
 
-This follows Meta's mutation-guided test generation, ACH ([paper](https://arxiv.org/abs/2501.12862)). It adds two ideas from their later JiT catching work ([paper](https://arxiv.org/abs/2601.22832)): diff-scoped runs, and asking engineers a yes/no question about a behavior change instead of handing them test code.
+| Module | Purpose |
+|---|---|
+| `cli.py` | Command-line options. |
+| `pipeline.py` | The main loop: mutate, triage, generate, report, publish. |
+| `config.py` | Settings. |
+| `mutation.py` | mutmut wrapper. |
+| `source_context.py` | Function source, line numbers, cosmetic-change rule and diff mode. |
+| `triage.py` | Verdicts, prompts and cache. |
+| `generator.py` | The test-writing loop. |
+| `verify.py`, `lint.py`, `edit.py` | Checks, static rules and test insertion. |
+| `codex.py`, `agy.py`, `llm.py` | Codex, Antigravity and OpenAI providers. |
+| `skills/` | The bundled Antigravity skill. |
+| `reporting.py`, `runlog.py` | Reports, history and run logs. |
+| `github.py` | PRs, issues and comments. |
+
+The design follows Meta's work on [mutation-guided test generation](https://arxiv.org/abs/2501.12862). Diff-scoped runs and yes/no questions about behavior come from their later work on [just-in-time catching tests](https://arxiv.org/abs/2601.22832).
