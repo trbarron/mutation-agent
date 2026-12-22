@@ -31,5 +31,8 @@ jobs:
           .venv/bin/mutation-agent --no-llm
           .venv/bin/python -c 'import json; assert json.load(open("mutants/mutmut-cicd-stats.json"))["survived"] == 2'
           printf '\n\ndef test_boundary():\n    assert allowed(18)\n' >> tests/test_age.py
+          .venv/bin/mutation-agent verify age_gate.rules.x_allowed__mutmut_1 tests/test_age.py::test_boundary --flaky-runs 1
+          .venv/bin/mutation-agent install-skill
+          test -f .agents/skills/mutation-hardening/SKILL.md
           .venv/bin/mutation-agent --no-llm
           .venv/bin/python -c 'import json; assert json.load(open("mutants/mutmut-cicd-stats.json"))["killed"] == 2'

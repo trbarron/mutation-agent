@@ -40,15 +40,17 @@ Check each item:
    base_branch = "main"                 # PRs target this branch
    hints_file = "docs/mutation-hints.md"
    # Optional, with defaults:
-   # provider = "codex"        # ChatGPT sign-in via Codex CLI
+   # provider = "codex"        # "codex", "agy" (Antigravity CLI), or "openai"
    # triage_model = "default"
    # generate_model = "default"
+   # agy_effort = "medium"     # none|low|medium|high|xhigh|max (for agy)
+   # allow_crash_errors = []   # e.g. ["TypeError", "KeyError"] if part of the public contract
    # max_attempts = 5        # try_test calls per mutant
    # flaky_runs = 3          # extra passes required on the original code
    # max_test_lines = 60
    ```
 
-   `source_paths` defaults to the one in `[tool.mutmut]`. The loop writes new tests into exactly one file, `test_file`. If your tests are split into several files, choose the one where new unit tests belong, or run the loop once per file with a different setting.
+   `source_paths` defaults to the one in `[tool.mutmut]`. The automated loop writes new tests into `test_file`, while reading covering tests and `conftest.py` fixtures across your test suite and running the full configured test selection at verification time. For multi-file repositories where you want new tests placed across different test files (or code refactored first), install the interactive skill with `uv run mutation-agent install-skill` and validate each test with `uv run mutation-agent verify <mutant> <node_id>`.
 4. Add these lines to `.gitignore`:
 
    ```
@@ -101,7 +103,7 @@ The built-in rule recognizes changes to direct message literals and docstrings. 
 
 The optional model stages send source extracts, test examples, hints and failure output to the configured provider. Only use them with code you may share. Keep the local cache private. Generated Python runs during verification, before you approve keeping it. Use a disposable environment with no production credentials, no access to hardware and restricted network access. The file guard restores the test file only. It cannot undo arbitrary side effects.
 
-Install the Codex CLI on a trusted development machine. Run `codex login` and select ChatGPT, then verify with `codex login status`. The default provider uses your Codex allowance. The framework removes API keys from the CLI environment and stops on provider errors. For explicitly metered API runs, see [provider selection](REFERENCE.md#choose-a-provider).
+Install the Codex CLI (`codex login`, verify with `codex login status`) or the Antigravity CLI (`agy login`, verify with `agy usage` and select `--provider agy`) on a trusted development machine. Both CLI providers use your plan allowance, strip API and cloud keys from the subprocess environment, and stop on provider errors. For explicitly metered API runs, see [provider selection](REFERENCE.md#choose-a-provider).
 
 Start with `uv run mutation-agent --dry-run --limit 1`. Review the result and usage before increasing the limit. The limit bounds the number of open mutants. Test generation can take multiple calls. A batch contains at most 32 mutations from one function. If you hit a usage limit, rerun after reset to reuse completed triage decisions.
 

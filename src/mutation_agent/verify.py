@@ -14,12 +14,28 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import lint, mutation
+from . import lint, mutation, source_context as sc
 from .config import Config, subprocess_env
 from .mutation import Mutant
 from .edit import EditError, insert_test
 
 _MAX_OUTPUT = 4000
+
+
+def _mutant_pythonpath(cfg: Config, mutants_root: Path, existing: str | None) -> str:
+    """Give copied source roots inside ``mutants/`` priority over editable installs."""
+    entries = [str(mutants_root / "src"), str(mutants_root / "source")]
+    for sp in cfg.source_paths:
+        sp_clean = sp.rstrip("/")
+        if not sp_clean.endswith(".py") and "/" in sp_clean:
+            parent = sp_clean.rsplit("/", 1)[0]
+            candidate = str(mutants_root / parent)
+            if candidate not in entries:
+                entries.append(candidate)
+    entries.append(str(mutants_root))
+    if existing:
+        entries.append(existing)
+    return os.pathsep.join(entries)
 
 
 def run_pytest(cfg: Config, *targets: str, root: Path | None = None,
@@ -30,8 +46,7 @@ def run_pytest(cfg: Config, *targets: str, root: Path | None = None,
     if mutant:
         root = cfg.root / "mutants"
         env["MUTANT_UNDER_TEST"] = mutant
-        # Give copied src-layout packages priority over editable installs.
-        env["PYTHONPATH"] = os.pathsep.join([str(root / "src"), str(root / "source"), str(root)])
+        env["PYTHONPATH"] = _mutant_pythonpath(cfg, root, env.get("PYTHONPATH"))
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "pytest.xml"
         args = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short"]
@@ -103,31 +118,17 @@ class Verdict:
         return f"RESULT: {'ACCEPTED' if self.accepted else 'REJECTED at ' + self.stage}{done}\n{self.message}"
 
 
-def check_candidate(
-    cfg: Config, mutant: Mutant, class_name: str | None, test_code: str, guard: FileGuard, log_path: Path | None = None
+def _run_execution_gates(
+    cfg: Config,
+    mutant: Mutant,
+    node_id: str,
+    *,
+    flaky_runs: int,
+    run_suite: bool,
+    log_path: Path | None = None,
 ) -> Verdict:
-    """Apply every gate to one candidate test. On success the test stays in the file.
-
-    Gates, cheapest first:
-      1. static lint (lint.py)
-      2. inserts cleanly into the test file
-      3. passes on the original code
-      4. fails on the mutant (mutmut reports it killed)
-      5. passes ``cfg.flaky_runs`` more times on the original
-      6. the whole test file still passes
-    """
-    problems = lint.lint_test(test_code, mutant.function, mutant.class_name, cfg.max_test_lines)
-    if problems:
-        return Verdict(False, "lint", "Fix these problems:\n- " + "\n- ".join(problems))
-
-    try:
-        new_source, suffix = insert_test(guard.original, test_code, class_name or None)
-    except EditError as e:
-        return Verdict(False, "insert", str(e))
-    node_id = f"{cfg.test_file}::{suffix}"
-    guard.write(new_source)
-    checks = []
-
+    """Gates 3-6 shared by ``check_candidate`` and standalone ``mutation-agent verify``."""
+    checks: list[str] = []
     try:
         ok, out = run_pytest(cfg, node_id, require_pass=True)
         if not ok:
@@ -148,17 +149,89 @@ def check_candidate(
                            node_id, checks)
         checks.append("the new test alone fails on the mutant")
 
-        for i in range(cfg.flaky_runs):
+        for i in range(flaky_runs):
             ok, out = run_pytest(cfg, node_id, require_pass=True)
             if not ok:
                 return Verdict(False, "flaky", f"The test failed on run {i + 2} of the original code: it is flaky.\n" + trim(out), node_id, checks)
-        checks.append(f"passes {cfg.flaky_runs} more runs on the original (not flaky)")
+        if flaky_runs > 0:
+            checks.append(f"passes {flaky_runs} more runs on the original (not flaky)")
 
-        ok, out = run_pytest(cfg, cfg.test_file)
-        if not ok:
-            return Verdict(False, "suite", "The test file fails with this test added. It may leak state into other tests.\n" + trim(out), node_id, checks)
-        checks.append("the whole test file passes")
+        if run_suite:
+            targets = cfg.suite_targets()
+            ok, out = run_pytest(cfg, *targets)
+            if not ok:
+                return Verdict(False, "suite", "The test suite fails with this test added. It may leak state into other tests.\n" + trim(out), node_id, checks)
+            checks.append("the test suite passes")
     except mutation.MutmutError as e:
         return Verdict(False, "mutant", f"mutmut could not run the mutant: {e}", node_id, checks)
 
     return Verdict(True, "accepted", "The test kills the mutant and passes every check.", node_id, checks)
+
+
+def check_candidate(
+    cfg: Config, mutant: Mutant, class_name: str | None, test_code: str, guard: FileGuard, log_path: Path | None = None
+) -> Verdict:
+    """Apply every gate to one candidate test. On success the test stays in the file.
+
+    Gates, cheapest first:
+      1. static lint (lint.py)
+      2. inserts cleanly into the test file
+      3. passes on the original code
+      4. fails on the mutant (mutmut reports it killed)
+      5. passes ``cfg.flaky_runs`` more times on the original
+      6. the test suite still passes
+    """
+    problems = lint.lint_test(
+        test_code,
+        mutant.function,
+        mutant.class_name,
+        cfg.max_test_lines,
+        module=mutant.module,
+        allow_crash_errors=set(cfg.allow_crash_errors),
+    )
+    if problems:
+        return Verdict(False, "lint", "Fix these problems:\n- " + "\n- ".join(problems))
+
+    try:
+        new_source, suffix = insert_test(guard.original, test_code, class_name or None)
+    except EditError as e:
+        return Verdict(False, "insert", str(e))
+    node_id = f"{cfg.test_file}::{suffix}"
+    guard.write(new_source)
+    verdict = _run_execution_gates(
+        cfg, mutant, node_id, flaky_runs=cfg.flaky_runs, run_suite=True, log_path=log_path
+    )
+    if not verdict.accepted:
+        guard.restore()
+    return verdict
+
+
+def verify_existing(
+    cfg: Config,
+    mutant: Mutant,
+    node_id: str,
+    *,
+    flaky_runs: int | None = None,
+    run_lint: bool = True,
+    run_suite: bool = True,
+    log_path: Path | None = None,
+) -> Verdict:
+    """Run the deterministic gates on an already-written test in any test file."""
+    if run_lint:
+        try:
+            test_code, _, _ = sc.extract_test_node(cfg.root, node_id)
+        except (ValueError, FileNotFoundError, LookupError) as e:
+            return Verdict(False, "lint", str(e), node_id)
+        problems = lint.lint_test(
+            test_code,
+            mutant.function,
+            mutant.class_name,
+            cfg.max_test_lines,
+            module=mutant.module,
+            allow_crash_errors=set(cfg.allow_crash_errors),
+        )
+        if problems:
+            return Verdict(False, "lint", "Fix these problems:\n- " + "\n- ".join(problems), node_id)
+
+    runs = cfg.flaky_runs if flaky_runs is None else flaky_runs
+    return _run_execution_gates(cfg, mutant, node_id, flaky_runs=runs, run_suite=run_suite, log_path=log_path)

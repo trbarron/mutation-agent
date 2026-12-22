@@ -13,12 +13,11 @@ from dataclasses import dataclass
 from . import github, mutation, reporting, verify
 from . import source_context as sc
 from .config import Config
-from .codex import CodexError
 from .generator import Approver, Outcome, generate
-from .llm import LLM
+from .llm import LLM, ProviderError
 from .mutation import Mutant
 from .runlog import RunLog
-from .triage import TriageResult, triage_all
+from .triage import TriageResult, rule_triage, triage_all
 
 
 @dataclass
@@ -46,7 +45,7 @@ def collect_open_mutants(cfg: Config, opts: Options, changed: dict[str, set[str]
     statuses = mutation.results(cfg)
     covering = mutation.covering_tests(cfg)
     mutants = []
-    for name, status in sorted(statuses.items()):
+    for name, status in statuses.items():
         if status not in mutation.OPEN_STATUSES:
             continue
         if opts.only and not fnmatch.fnmatchcase(name, opts.only):
@@ -57,21 +56,46 @@ def collect_open_mutants(cfg: Config, opts: Options, changed: dict[str, set[str]
             continue
         m.covering_tests = covering.get(m.mangled_function, [])
         mutants.append(m)
+    mutants.sort(key=lambda m: (m.mangled_function, m.number))
     if opts.limit:
-        mutants = mutants[: opts.limit]
+        if opts.use_llm:
+            # Don't let rule-ignored cosmetic mutants consume the LLM --limit budget.
+            selected: list[Mutant] = []
+            non_rule = 0
+            for m in mutants:
+                if rule_triage(cfg, m) is not None:
+                    selected.append(m)
+                elif non_rule < opts.limit:
+                    selected.append(m)
+                    non_rule += 1
+                if non_rule >= opts.limit:
+                    break
+            mutants = selected
+        else:
+            mutants = mutants[: opts.limit]
     for m in mutants:
         sc.enrich(cfg, m, with_tests=False)
     return mutants
 
 
 def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = None) -> dict:
+    if opts.diff_base and opts.pr != "none":
+        raise SystemExit(
+            "--pr builds branches from origin/<base>, which does not contain your --diff-base changes. "
+            "Omit --pr to keep tests on your current branch, or run without --diff-base."
+        )
+    if cfg.on_dependency_change != "rerun":
+        print(
+            "Warning: [tool.mutmut] on_dependency_change is not set to 'rerun'. "
+            "mutmut may reuse stale results after tests are edited."
+        )
     log = RunLog(cfg.cache_dir)
     log.event("provider", name=cfg.provider if opts.use_llm else "offline")
     mode = "diff" if opts.diff_base else "full"
     print(f"Run {log.run_id} ({mode}). Logs: {log.dir}")
 
-    _section("Check: the test file passes on the current code")
-    ok, out = verify.run_pytest(cfg, cfg.test_file)
+    _section("Check: the test suite passes on the current code")
+    ok, out = verify.run_pytest(cfg, *cfg.suite_targets())
     if not ok:
         print(verify.trim(out, 2000))
         raise SystemExit("The test suite fails before any change. Fix it first.")
@@ -89,7 +113,11 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
     patterns: list[str] = []
     if opts.diff_base:
         changed = sc.changed_functions(cfg, opts.diff_base)
-        patterns = [mutation.function_pattern(sc.guess_module(f), q) for f, qs in changed.items() for q in sorted(qs)]
+        patterns = [
+            mutation.function_pattern(sc.guess_module(f, cfg.source_paths), q)
+            for f, qs in changed.items()
+            for q in sorted(qs)
+        ]
         print(f"Changed since {opts.diff_base}: " + (", ".join(f"{f}:{q}" for f, qs in changed.items() for q in sorted(qs)) or "nothing"))
         if not patterns:
             return empty_diff("No configured functions changed.")
@@ -118,7 +146,7 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
     outcomes: list[Outcome] = []
     killed = set()
     already_killed = 0
-    snapshot = cfg.test_path.read_bytes()
+    snapshot = cfg.test_path.read_bytes() if cfg.test_file and cfg.test_path.exists() else b""
     queue = [t for t in triaged if t.verdict == "write_test"]
     if any(t.verdict == "error" for t in triaged):
         raise SystemExit(f"Triage incomplete. Re-run to reuse cached answers. Details in {log.dir / 'triage.json'}.")
@@ -158,7 +186,7 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
                 if outcome.status == "accepted":
                     tests_changed = True
                     checked.clear()
-            except CodexError as e:
+            except ProviderError as e:
                 outcome = Outcome("error", t.mutant.name, reason=str(e))
                 outcomes.append(outcome)
                 log.event("outcome", **outcome.to_dict())
@@ -204,10 +232,15 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
     if opts.file_issues and reports and not failed:
         _section("Issues")
         issues = github.file_issues(cfg, reports)
-    if accepted and after:
-        # Include collateral kills of earlier targets and ignored mutations too.
-        statuses = mutation.results(cfg)
-        killed.update(t.mutant.name for t in triaged if statuses.get(t.mutant.name) in mutation.KILLED_STATUSES)
+    if accepted:
+        if mode == "diff" and not after:
+            # Refresh remaining diff-scoped mutants so comment.md includes collateral kills.
+            remaining = [t.mutant.name for t in triaged if t.mutant.name not in killed]
+            if remaining:
+                mutation.run(cfg, remaining, max_children=opts.max_children, log_path=log.mutmut_log)
+        if after or mode == "diff":
+            statuses = mutation.results(cfg)
+            killed.update(t.mutant.name for t in triaged if statuses.get(t.mutant.name) in mutation.KILLED_STATUSES)
     body = reporting.diff_comment(cfg, opts.diff_base, triaged, outcomes, reports, prs, killed)
     log.write("comment.md", body)
 

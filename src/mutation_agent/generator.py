@@ -113,7 +113,8 @@ def build_prompt(cfg: Config, triaged: TriageResult) -> str:
     module_tests = sc.module_level_tests(test_source)
     if module_tests:
         class_lines.append(f"- (module-level functions): {', '.join(module_tests[:12])}")
-    examples = sc.extract_tests(test_source, mutant.covering_tests)
+    examples = sc.extract_tests(test_source, mutant.covering_tests, root=cfg.root)
+    fixtures = sc.extract_fixtures(cfg, test_source)
     parts = [
         f"Mutant {mutant.name} ({mutant.status}) at {mutant.source_file}:{mutant.line} in {mutant.qualname}.",
         "",
@@ -133,7 +134,11 @@ def build_prompt(cfg: Config, triaged: TriageResult) -> str:
         "```python", sc.header_of_test_file(test_source), "```",
         "",
         "Test classes and their fixtures:",
-        *class_lines,
+        *(class_lines or ["(none)"]),
+    ]
+    if fixtures:
+        parts += ["", "Available pytest fixtures:", "```python", fixtures, "```"]
+    parts += [
         "",
         "Existing tests that run this code (they pass on the mutant, so they miss it):",
     ]

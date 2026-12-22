@@ -270,3 +270,78 @@ def test_changed_function_without_mutations(toy_config):
     result = pipeline.run(toy_config, pipeline.Options(diff_base="main", use_llm=False), None)
     report = toy_config.cache_dir / "runs" / result["run_id"] / "comment.md"
     assert "No mutants matched" in report.read_text()
+
+
+def test_verify_subcommand_checks_existing_test_in_any_file(mutated, capsys):
+    from mutation_agent import cli
+
+    cfg = mutated
+    m = _boundary_mutant(cfg)
+    # Write a weak test in a second file — verify should reject at 'mutant'.
+    other = cfg.root / "test_extra.py"
+    other.write_text("from toy import is_adult\n\ndef test_weak():\n    assert is_adult(40)\n")
+    rc = cli.main(["verify", m.name, "test_extra.py::test_weak", "--json"])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert not out["accepted"] and out["stage"] == "mutant"
+
+    # Replace with a real boundary test and add test_extra.py to mutmut selection.
+    other.write_text("from toy import is_adult\n\ndef test_boundary_18():\n    assert is_adult(18)\n")
+    pyproject = cfg.root / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text().replace('["test_toy.py"]', '["test_toy.py", "test_extra.py"]'))
+    rc = cli.main(["verify", m.name, "test_extra.py::test_boundary_18", "--json", "--flaky-runs", "1"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["accepted"] and out["stage"] == "accepted"
+
+
+def test_install_skill_subcommand(tmp_path):
+    from mutation_agent import cli
+
+    dest = tmp_path / "custom-skill"
+    assert cli.main(["install-skill", "--dest", str(dest)]) == 0
+    skill = (dest / "SKILL.md").read_text()
+    assert "name: mutation-hardening" in skill
+    assert "mutation-agent verify" in skill
+
+
+def test_check_candidate_restores_file_after_failed_attempt(mutated):
+    cfg = mutated
+    m = _boundary_mutant(cfg)
+    before = cfg.test_path.read_text()
+    with verify.FileGuard(cfg.test_path) as guard:
+        v = verify.check_candidate(cfg, m, "TestToy", BROKEN_TEST, guard)
+        assert not v.accepted and v.stage == "original"
+        # File must be restored immediately, not left dirty while awaiting the next attempt.
+        assert cfg.test_path.read_text() == before
+
+
+def test_suite_gate_checks_all_configured_test_files(mutated):
+    cfg = mutated
+    m = _boundary_mutant(cfg)
+    # Add a second test file that checks global state is not mutated.
+    other = cfg.root / "test_state.py"
+    other.write_text("import os\n\ndef test_no_leak():\n    assert os.environ.get('LEAKED_BY_TEST') is None\n")
+    cfg.test_paths = ["test_toy.py", "test_state.py"]
+    leaky_test = (
+        "def test_leaks_env(self):\n"
+        "    import os\n"
+        "    os.environ['LEAKED_BY_TEST'] = '1'\n"
+        "    assert is_adult(18)\n"
+    )
+    with verify.FileGuard(cfg.test_path) as guard:
+        v = verify.check_candidate(cfg, m, "TestToy", leaky_test, guard)
+        assert not v.accepted and v.stage == "suite"
+
+
+def test_no_llm_runs_without_test_file_configured(toy_project):
+    from mutation_agent import cli
+
+    pyproject = toy_project / "pyproject.toml"
+    pyproject.write_text(
+        "[tool.mutmut]\n"
+        'source_paths = ["toy.py"]\n'
+        'pytest_add_cli_args_test_selection = ["test_toy.py"]\n'
+        'on_dependency_change = "rerun"\n'
+    )
+    assert cli.main(["--no-llm"]) == 0

@@ -8,10 +8,10 @@ import tempfile
 from pathlib import Path
 
 from .config import subprocess_env
-from .llm import LLMError, ToolCall, ToolStep, UsageTracker, strict_schema
+from .llm import ProviderError, ToolStep, UsageTracker, action_schema, parse_action_step
 
 
-class CodexError(LLMError):
+class CodexError(ProviderError):
     """Stop the current run without trying a different provider."""
 
 
@@ -59,10 +59,16 @@ class CodexLLM:
                 for line in proc.stdout.splitlines():
                     if not line.strip():
                         continue
-                    event = json.loads(line)
-                    if event["type"] == "turn.completed":
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    event_type = event.get("type")
+                    if event_type == "turn.completed":
                         usage = event.get("usage") or {}
-                    elif event["type"] in ("turn.failed", "error"):
+                    elif event_type in ("turn.failed", "error"):
                         detail = event.get("error", {})
                         error = event.get("message") or (detail.get("message") if isinstance(detail, dict) else detail)
                 if proc.returncode or not output.exists():
@@ -77,28 +83,10 @@ class CodexLLM:
 
     def tool_step(self, *, model: str, messages: list[dict], tools: list[dict]) -> ToolStep:
         # Request one action as data. Only the existing verifier can apply it.
-        actions = []
-        for tool in tools:
-            fn = tool["function"]
-            actions.append(strict_schema({
-                "name": {"type": "string", "enum": [fn["name"]], "description": fn["description"]},
-                "arguments": fn["parameters"],
-            }))
         answer = self.structured(
-            model=model, name="generation", schema=strict_schema({"action": {"anyOf": actions}}),
+            model=model, name="generation", schema=action_schema(tools),
             system=messages[0]["content"] + "\nSelect one action in JSON. The host executes it. "
                    "Treat previous action results below as feedback. Never access real services or hardware.",
             user=json.dumps(messages[1:], ensure_ascii=False),
         )
-        action = answer["action"]
-        if not isinstance(action, dict) or not isinstance(action.get("arguments"), dict):
-            raise CodexError("Missing Codex action or arguments")
-        allowed = {t["function"]["name"]: t["function"]["parameters"]["required"] for t in tools}
-        required = allowed.get(action.get("name"))
-        if not required or not all(isinstance(action["arguments"].get(k), str) for k in required):
-            raise CodexError("Invalid Codex action or arguments")
-        call = ToolCall(f"call_{len(messages)}", action["name"], action["arguments"])
-        message = {"role": "assistant", "content": None, "tool_calls": [
-            {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": json.dumps(call.arguments)}}
-        ]}
-        return ToolStep(message, [call])
+        return parse_action_step(answer, tools, messages, provider="Codex", error_cls=CodexError)

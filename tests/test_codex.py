@@ -140,3 +140,24 @@ def test_generation_rejects_unrecognized_action(codex_cli):
     replies.append({"action": {"name": "other", "arguments": {}}})
     with pytest.raises(CodexError, match="Invalid Codex action"):
         CodexLLM().tool_step(model="default", messages=[{"content": "write a test"}], tools=generator.TOOLS)
+
+
+def test_codex_ignores_non_json_stdout_warnings(monkeypatch):
+    def run(cmd, **kw):
+        if cmd == ["codex", "login", "status"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "Logged in using ChatGPT")
+        Path(cmd[cmd.index("--output-last-message") + 1]).write_text(json.dumps({"verdict": "ignore"}))
+        stdout = "WARNING: CLI update available\n" + json.dumps({"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 2}})
+        return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    client = CodexLLM()
+    ans = client.structured(
+        model="default",
+        system="s",
+        user="u",
+        name="triage",
+        schema={"type": "object", "properties": {"verdict": {"type": "string"}}, "required": ["verdict"], "additionalProperties": False},
+    )
+    assert ans == {"verdict": "ignore"}
+    assert client.usage.to_dict()["codex/default"] == {"calls": 1, "input_tokens": 5, "output_tokens": 2}

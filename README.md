@@ -1,6 +1,6 @@
 # Mutation Agent
 
-Find gaps in a Python test suite, use Codex to propose tests, and verify each test against the original code and one specific mutation. Run locally on macOS or Linux with Python 3.12+ and pytest. The offline workflow needs neither Codex nor an API key.
+Find gaps in a Python test suite with `mutmut`, triage survivors into ignore / write test / possible bug, and verify every new test against the original code and one specific mutation. Works offline (`--no-llm`), automated with **Codex CLI**, **Antigravity CLI (`agy`)**, or the **OpenAI API**, or interactively from an `agy` session via `mutation-agent verify` and the bundled `mutation-hardening` skill. Run locally on macOS or Linux with Python 3.12+ and pytest.
 
 ## Install in another project
 
@@ -33,17 +33,43 @@ uv run --locked mutation-agent --no-llm --diff-base origin/main
 
 Inspect the report under `.mutation_agent_cache/runs/`. A survivor can be a missing test, an equivalent change or a sign that the current code is wrong. The [playbook](docs/PLAYBOOK.md) explains how to tell them apart and includes a case study from Cat Finder.
 
-## Propose tests with Codex
+## Propose tests with Codex or Antigravity (`agy`)
 
-Install the Codex CLI and sign in through ChatGPT with `codex login`. Use only code you can share with the provider. The CLI receives selected code, tests and failure output. Generated tests execute **before** you approve keeping them. Run this step in a disposable environment with restricted access to the network, files and credentials.
+**Codex (default):** Install the Codex CLI and sign in through ChatGPT with `codex login`.
+
+**Antigravity (`agy`):** Install `agy` and sign in with `agy login`, then pass `--provider agy` (or set `provider = "agy"` in `[tool.mutation_agent]`).
+
+Use only code you can share with the provider. The CLI receives selected code, tests and failure output. Generated tests execute **before** you approve keeping them. Run this step in a disposable environment with restricted access to the network, files and credentials.
 
 ```bash
+# With Codex (default)
 codex login status
 uv run --locked mutation-agent --dry-run --limit 10
 uv run --locked mutation-agent --limit 10
+
+# With Antigravity CLI (agy)
+agy usage
+uv run --locked mutation-agent --provider agy --effort low --dry-run --limit 10
+uv run --locked mutation-agent --provider agy --limit 10
 ```
 
-Codex uses your plan allowance. There is no automatic API fallback. To opt in to API billing, install the `openai` extra and select `--provider openai`. See the [CLI reference](docs/REFERENCE.md) for model selection, quality checks and optional GitHub actions.
+Both CLI providers use your plan allowance with no automatic API fallback. To opt in to API billing, install the `openai` extra and select `--provider openai`. See the [CLI reference](docs/REFERENCE.md) for model selection, quality checks and optional GitHub actions.
+
+## Drive mutation testing interactively with `agy`
+
+For multi-file repositories or code that benefits from refactoring before testing, you can let an interactive `agy` session read the whole repository, write tests in the right files, and verify each test deterministically with `mutation-agent verify`:
+
+```bash
+uv run --locked mutation-agent install-skill          # installs .agents/skills/mutation-hardening/SKILL.md
+# or install once for all repositories:
+uv run --locked mutation-agent install-skill --global
+```
+
+Then ask `agy` to harden your tests (or harden changed functions on your branch). It runs `mutation-agent --no-llm`, triages survivors, writes tests in the appropriate test modules, and validates each one with:
+
+```bash
+uv run --locked mutation-agent verify <mutant_name> <tests/test_file.py::test_name>
+```
 
 ## Verify the installation
 

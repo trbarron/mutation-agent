@@ -236,6 +236,134 @@ def test_lint_allows_value_errors_that_are_contracts():
     assert lint.lint_test(code, "parse", None) == []
 
 
+def test_lint_does_not_falsely_reject_fingerprint_or_dependency_patch():
+    # Word containing 'print' as substring must not be flagged as print-only assertion.
+    fp = "def test_fp():\n    assert fingerprint('abc') == 'xyz'\n"
+    assert lint.lint_test(fp, "fingerprint", None) == []
+    # capsys.readouterr IS print/stdout-only.
+    cap = "def test_cap(capsys):\n    greet('a')\n    assert 'a' in capsys.readouterr().out\n"
+    assert any("printed output" in p for p in lint.lint_test(cap, "greet", None))
+    # Patching requests.get when testing Client.get must not be flagged as self-patch.
+    method_code = dedent('''
+        @patch("requests.get")
+        def test_client_get(mock_get):
+            mock_get.return_value = 200
+            assert Client().get("/") == 200
+    ''')
+    assert lint.lint_test(method_code, "get", "Client", module="pkg.client") == []
+    # Patching Client.get itself IS flagged.
+    self_patch = dedent('''
+        @patch("pkg.client.Client.get")
+        def test_client_get(mock_get):
+            assert Client().get("/") == 200
+    ''')
+    assert any("patches pkg.client.Client.get" in p for p in lint.lint_test(self_patch, "get", "Client", module="pkg.client"))
+    # Patching subprocess.run when testing module function pkg.runner.run is allowed.
+    fn_code = dedent('''
+        @patch("subprocess.run")
+        def test_run(mock_run):
+            mock_run.return_value = 0
+            assert run() == 0
+    ''')
+    assert lint.lint_test(fn_code, "run", None, module="pkg.runner") == []
+    # allow_crash_errors lets repos opt in to TypeError contracts.
+    type_err = "def test_bad_type():\n    with pytest.raises(TypeError):\n        parse(123)\n"
+    assert any("lock in a crash" in p for p in lint.lint_test(type_err, "parse", None))
+    assert lint.lint_test(type_err, "parse", None, allow_crash_errors={"TypeError"}) == []
+
+
+def test_find_function_disambiguates_property_setter():
+    src = dedent('''
+        class Box:
+            @property
+            def value(self):
+                return self._v
+
+            @value.setter
+            def value(self, v):
+                self._v = v + 1
+    ''')
+    mut_src = "def value(self, v):\n    self._v = v - 1\n"
+    tree = ast.parse(src)
+    mut_fn = ast.parse(mut_src).body[0]
+    found = sc.find_function(tree, "value", "Box", mut_fn=mut_fn)
+    assert found is not None and found.lineno == 7
+
+
+def test_extract_tests_and_fixtures_across_files(tmp_path):
+    (tmp_path / "conftest.py").write_text(dedent('''
+        import pytest
+
+        @pytest.fixture
+        def shared_client():
+            return "client"
+    '''))
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_a.py").write_text("def test_a():\n    assert True\n")
+    (tests_dir / "test_b.py").write_text(dedent('''
+        import pytest
+
+        @pytest.fixture
+        def local_data():
+            return [1, 2]
+
+        def test_in_other_file():
+            assert 1 == 1
+    '''))
+    from mutation_agent.config import Config
+    cfg = Config(root=tmp_path, source_paths=["pkg.py"], test_file="tests/test_a.py")
+    fixtures = sc.extract_fixtures(cfg, (tests_dir / "test_a.py").read_text())
+    assert "def shared_client" in fixtures
+    extracted = sc.extract_tests(
+        (tests_dir / "test_a.py").read_text(),
+        ["tests/test_b.py::test_in_other_file"],
+        root=tmp_path,
+    )
+    assert len(extracted) == 1 and "test_in_other_file" in extracted[0]
+
+
+def test_guess_module_handles_source_and_custom_roots():
+    assert sc.guess_module("src/pkg/mod.py") == "pkg.mod"
+    assert sc.guess_module("source/pkg/mod.py") == "pkg.mod"
+    assert sc.guess_module("lib/pkg/mod.py", ["lib/pkg"]) == "pkg.mod"
+
+
+def test_triage_cache_survives_unrelated_test_header_edit(toy_config, fake_llm):
+    from mutation_agent.runlog import RunLog
+
+    cfg = toy_config
+    m = mutation.parse_name("toy.x_is_adult__mutmut_1", "survived")
+    m.source_file = "toy.py"
+    m.diff = "-    if age >= 18:\n+    if age > 18:"
+    answer = dict.fromkeys(triage.SCHEMA["properties"], "")
+    answer.update(better="original", verdict="write_test", ignore_kind="n/a", reason="boundary")
+    llm = fake_llm(answers=[answer])
+    log = RunLog(cfg.cache_dir)
+    first = triage.triage_all(cfg, llm, [m], log)
+    assert first[0].source == "llm"
+    # Add an unrelated import at the top of the test file; cache should still hit.
+    cfg.test_path.write_text("import json\n" + cfg.test_path.read_text())
+    second = triage.triage_all(cfg, llm, [m], log)
+    assert second[0].source == "cache" and len(llm.structured_calls) == 1
+
+
+def test_diff_base_with_pr_fails_fast(toy_config):
+    from mutation_agent import pipeline
+
+    with pytest.raises(SystemExit, match="--diff-base"):
+        pipeline.run(toy_config, pipeline.Options(diff_base="main", pr="each"), None)
+
+
+def test_workspace_and_packaged_skill_match():
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    workspace = repo / ".agents" / "skills" / "mutation-hardening" / "SKILL.md"
+    packaged = repo / "src" / "mutation_agent" / "skills" / "mutation-hardening" / "SKILL.md"
+    assert workspace.read_text() == packaged.read_text()
+
+
 def test_git_available():
     assert subprocess.run(["git", "--version"], capture_output=True).returncode == 0
 
@@ -293,7 +421,15 @@ def test_stats_without_gh(toy_config, monkeypatch):
 
 def test_test_process_environment(monkeypatch):
     from mutation_agent.config import subprocess_env
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "MUTANT_UNDER_TEST"):
+    for name in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "MUTANT_UNDER_TEST",
+    ):
         monkeypatch.setenv(name, "private")
         assert name not in subprocess_env()
 
