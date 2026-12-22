@@ -1,13 +1,13 @@
-"""Command line: ``python -m mutation_agent [run|verify|stats|install-skill] [options]``.
+"""Command line: ``mutation-agent [run|verify|stats|install-skill] [options]``.
 
 Examples:
-    python -m mutation_agent --dry-run                 # mutate and triage only
-    python -m mutation_agent --provider agy --limit 5  # write tests with Antigravity CLI
-    python -m mutation_agent --auto --pr each          # no prompts, one PR per test
-    python -m mutation_agent --diff-base origin/dev    # only what this branch changed
-    python -m mutation_agent verify pkg.x_f__mutmut_1 tests/test_pkg.py::test_f
-    python -m mutation_agent stats                     # score history, PR acceptance
-    python -m mutation_agent install-skill             # install the agy mutation-hardening skill
+    mutation-agent --dry-run                 # mutate and triage only
+    mutation-agent --provider agy --limit 5  # write tests with Antigravity CLI
+    mutation-agent --auto --pr each          # no prompts, one PR per test
+    mutation-agent --diff-base origin/main   # only what this branch changed
+    mutation-agent verify pkg.x_f__mutmut_1 tests/test_pkg.py::test_f
+    mutation-agent stats                     # score history, PR acceptance
+    mutation-agent install-skill             # install the agy mutation-hardening skill
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--dry-run", action="store_true", help="mutate and triage only; change no files")
     run.add_argument("--limit", type=positive_int, help="work on at most N open mutants")
     run.add_argument("--only", metavar="GLOB", help="only mutants whose name matches, e.g. 'cat_finder.x_get_label*'")
-    run.add_argument("--diff-base", metavar="REF", help="only mutate functions changed since REF (e.g. origin/dev)")
+    run.add_argument("--diff-base", metavar="REF", help="only mutate functions changed since REF (e.g. origin/main)")
     run.add_argument("--skip-mutation", action="store_true", help="reuse the last mutmut results")
     run.add_argument("--no-llm", action="store_true",
                      help="rules only: list surviving mutants without triage or tests (for CI without an API key)")

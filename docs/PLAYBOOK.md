@@ -1,237 +1,189 @@
-# How to harden a Python repository with mutation testing
+# Playbook: bring mutation testing to a Python repository
 
-Start with a passing suite. A mutation tool makes small changes to production code and checks whether the tests detect each one. For each survivor, decide whether the change is equivalent, the suite needs a test, or the original code may be wrong. Measurement and PR checks work without a model or API key.
+Steps 1 to 3 and CI work without a model or API key. Steps 4 to 7 use a model.
 
-Use a development checkout on macOS or Linux with Python 3.12 and uv. The example below uses a package in `src/mypkg/` and pytest tests in `tests/`. Change those paths to match your project. Keep the runtime environment separate from the testing tools.
+1. [Set up](#1-set-up)
+2. [Measure the baseline](#2-measure-the-baseline)
+3. [Cut the noise](#3-cut-the-noise)
+4. [Write a hints file](#4-write-a-hints-file)
+5. [Check the triage](#5-check-the-triage)
+6. [Generate and review tests](#6-generate-and-review-tests)
+7. [Answer the bug questions](#7-answer-the-bug-questions)
+8. [Keep it running](#8-keep-it-running)
 
-## Step 0. Check that the repo is ready
+[Troubleshooting](#troubleshooting) and notes on [other languages](#other-languages) are at the end.
 
-Check each item:
+## 1. Set up
 
-- [ ] The test suite passes, every time. Fix flaky tests first: mutation testing runs the suite hundreds of times and amplifies flakiness.
-- [ ] The tests run in seconds to a few minutes. For each mutant, mutmut runs only the tests that call the mutated function, but a 30-minute suite is still slow. Split off slow integration tests with a pytest marker and leave them out of the mutation run.
-- [ ] The code you want to harden is in functions or methods. mutmut 3 does not mutate module-level code.
-- [ ] Python 3.12 or later is available for the tooling (cat_finder uses 3.12). Your app can target an older version: only the test environment needs it.
-- [ ] You have `uv`, `git` and, for PRs and issues, `gh`.
+Check that the repository is ready:
 
-## Step 1. Install
+- **The tests pass every time.** Mutation testing runs them hundreds of times, so fix flaky tests first.
+- **The tests are fast.** Aim for seconds to a few minutes. Mark slow integration tests and leave them out of the mutation run.
+- **The code is in functions or methods.** mutmut does not mutate module-level code.
+- **The test environment has Python 3.12+.** Your application can target an older version.
 
-1. Follow the [installation instructions](../README.md#install-in-another-project) to add the package at a reviewed commit. If the project has no `pyproject.toml`, run `uv init --bare --python 3.12` first.
+Then follow the [quick start](../README.md#quick-start). If the project has no `pyproject.toml`, run `uv init --bare --python 3.12` first. A fuller configuration looks like this:
 
-2. Commit the updated lockfile. The package pins mutmut because it uses the indexed diff reader and interprets the result format. Use the same version and exclusions each time you compare scores.
+```toml
+[tool.pytest.ini_options]
+pythonpath = ["src"]                                  # omit for a flat layout
+testpaths = ["tests"]
+norecursedirs = ["mutants", ".mutation_agent_cache"]
 
-3. Merge the following settings into `pyproject.toml`. Preserve existing pytest settings and avoid duplicate TOML tables. For a flat layout, omit `pythonpath` and use the module filename in `source_paths`.
+[tool.mutmut]
+source_paths = ["src/mypkg"]                          # flat layout: the module's filename
+pytest_add_cli_args_test_selection = ["tests/"]
+on_dependency_change = "rerun"
 
-   ```toml
-   [tool.pytest.ini_options]
-   pythonpath = ["src"]
-   testpaths = ["tests"]
-   norecursedirs = ["mutants", ".mutation_agent_cache"]
-
-   [tool.mutmut]
-   on_dependency_change = "rerun"
-   source_paths = ["src/mypkg"]                          # what to mutate
-   pytest_add_cli_args_test_selection = ["tests/"]       # which tests to run
-   # Optional. Check that these calls have no side effects and their text is not part of the contract.
-   do_not_mutate_patterns = ['^\s*print\(', '^\s*(logger|logging|log)\.\w+\(']
-
-   [tool.mutation_agent]
-   test_file = "tests/test_core.py"     # where new tests go
-   base_branch = "main"                 # PRs target this branch
-   hints_file = "docs/mutation-hints.md"
-   # Optional, with defaults:
-   # provider = "codex"        # "codex", "agy" (Antigravity CLI), or "openai"
-   # triage_model = "default"
-   # generate_model = "default"
-   # agy_effort = "medium"     # none|low|medium|high|xhigh|max (for agy)
-   # allow_crash_errors = []   # e.g. ["TypeError", "KeyError"] if part of the public contract
-   # max_attempts = 5        # try_test calls per mutant
-   # flaky_runs = 3          # extra passes required on the original code
-   # max_test_lines = 60
-   ```
-
-   `source_paths` defaults to the one in `[tool.mutmut]`. The automated loop writes new tests into `test_file`, while reading covering tests and `conftest.py` fixtures across your test suite and running the full configured test selection at verification time. For multi-file repositories where you want new tests placed across different test files (or code refactored first), install the interactive skill with `uv run mutation-agent install-skill` and validate each test with `uv run mutation-agent verify <mutant> <node_id>`.
-4. Add these lines to `.gitignore`:
-
-   ```
-   mutants/
-   .mutation_agent_cache/
-   .venv/
-   .env
-   __pycache__/
-   ```
-
-5. Confirm `uv run mutation-agent --help` works. The [boundary example](../examples/age_gate/README.md) shows an end-to-end check.
-
-## Step 2. Measure the baseline
-
-```bash
-uv sync --locked
-uv run --locked pytest -q
-uv run --locked mutation-agent --no-llm
-uv run mutmut export-cicd-stats && cat mutants/mutmut-cicd-stats.json
+[tool.mutation_agent]
+test_file = "tests/test_core.py"
+base_branch = "main"
+hints_file = "docs/mutation-hints.md"
 ```
 
-Record the commit, mutmut version, exclusions and counts. The score is killed ÷ (total − skipped). Untested mutants, timeouts and crashes earn no credit. Compare full runs with the same settings. Refactors can change the denominator. Use `uv run mutation-agent stats` for local history.
+Generated tests go into one file, so choose the one where new unit tests belong. If you want tests placed across several files, or the code refactored first, use the [interactive skill](#work-interactively) instead. The [reference](REFERENCE.md#settings) lists every setting.
 
-For a small check of the setup, try a function that returns `age >= 18` with tests for ages 5 and 30. Both `age > 18` and `age >= 19` should survive. Add a test that accepts age 18. Repeat the full run and verify both mutants are killed. Use a scratch module or a similar real boundary in your code.
+Commit the configuration and lockfile. The package pins mutmut so that scores stay comparable.
 
-Then look at where the open mutants cluster:
+## 2. Measure the baseline
+
+```bash
+uv run pytest -q
+uv run mutation-agent --no-llm
+```
+
+The score is killed ÷ (total − skipped). Untested mutants, timeouts and crashes earn no credit. Record the commit and any exclusions with the score, and only compare full runs with the same settings. A refactor can change the total.
+
+Next, see which functions have the most open mutants:
 
 ```bash
 uv run mutmut results | sed -E 's/__mutmut_[0-9]+:.*//' | sort | uniq -c | sort -rn | head
 ```
 
-Read this list before you spend any tokens:
+| Pattern | What it suggests |
+|---|---|
+| Most survivors are in one function | It is probably hard to test. Extract functions that take their dependencies as arguments, then test those. |
+| Many `no tests` mutants | No test reaches that code. This is a coverage gap, and good input for test generation. |
+| Survivors in strings or constants | Check whether the value is part of the public contract. Paths, keys and status codes often are. |
 
-- **Most survivors in one function?** That function is probably hard to test. For example, a 100-line `main()` that talks to hardware held 56% of cat_finder's survivors. A test can catch these mutations but may need many mocks. Consider extracting functions that take their dependencies as arguments, then test the new pieces.
-- **Many `no tests` mutants?** No test reaches that code at all, which is a coverage gap rather than a weak assertion. These mutants are fine input for the loop.
-- **Survivors in string formatting or constants?** Check whether the text or value is part of the public contract before excluding it. Paths, keys and status codes often matter.
+## 3. Cut the noise
 
-## Step 3. Cut the noise
+Exclude mutants that don't matter before you spend time or tokens on them. In `[tool.mutmut]`:
 
-Filtering irrelevant mutations reduces prompt size and review time. Remove that noise at the source:
+```toml
+# Skip statements that start on a matching line
+do_not_mutate_patterns = ['^\s*print\(', '^\s*(logger|logging|log)\.\w+\(']
+# Skip whole files
+do_not_mutate = ["src/mypkg/generated/*"]
+# Turn off whole mutation types
+disable_mutation_types = ["string.lower", "string.upper"]
+```
 
-- `do_not_mutate_patterns`: a regex per line. A statement that starts on a matching line is skipped.
-- `# pragma: no mutate` on one line, or the block forms that mutmut documents.
-- `disable_mutation_types`: turns off whole mutation types (for example `["string.lower", "string.upper"]`). `mutmut run` lists the available types if you give a wrong one.
-- `do_not_mutate = ["src/mypkg/generated/*"]` skips whole files.
+For a single line, use `# pragma: no mutate`.
 
-The built-in rule recognizes changes to direct message literals and docstrings. Review these decisions if exception text or log output is a public contract.
+First check that the excluded calls have no side effects and that their text isn't part of a contract. Mutation Agent also ignores changes to message text and docstrings during triage, so review those verdicts if exception or log text matters to you.
 
-## Step 4. Decide the model and the budget
+## 4. Write a hints file
 
-The optional model stages send source extracts, test examples, hints and failure output to the configured provider. Only use them with code you may share. Keep the local cache private. Generated Python runs during verification, before you approve keeping it. Use a disposable environment with no production credentials, no access to hardware and restricted network access. The file guard restores the test file only. It cannot undo arbitrary side effects.
+The model already sees the mutated function, the diff, the tests that reach it, the top of the test file and nearby pytest fixtures. Use `hints_file` for what the code can't show, in five to ten bullets:
 
-Install the Codex CLI (`codex login`, verify with `codex login status`) or the Antigravity CLI (`agy login`, verify with `agy usage` and select `--provider agy`) on a trusted development machine. Both CLI providers use your plan allowance, strip API and cloud keys from the subprocess environment, and stop on provider errors. For explicitly metered API runs, see [provider selection](REFERENCE.md#choose-a-provider).
+- How external systems are faked, such as hardware libraries, cloud clients and the network.
+- Which fixtures or helpers to reuse.
+- What never to do, such as real network calls, writes outside a temp directory or sleeping.
+- Which entry points loop forever, and how existing tests stop them.
 
-Start with `uv run mutation-agent --dry-run --limit 1`. Review the result and usage before increasing the limit. The limit bounds the number of open mutants. Test generation can take multiple calls. A batch contains at most 32 mutations from one function. If you hit a usage limit, rerun after reset to reuse completed triage decisions.
+See the [Cat Finder hints](../examples/cat_finder.md) for an example.
 
-For each verdict, compare the two behaviors against the contract. Codex can misclassify a behavior even when the output follows the schema. When the response says the mutant is better, the framework routes it to human review.
+## 5. Check the triage
 
-## Step 5. Write the hints file
-
-The prompts contain the mutated function, the diff, the tests that already reach the code, the top of the test file and the test classes with their `setUp`. That is everything the code itself can show. The hints file is for what it can't show. Keep it to five to ten bullets:
-
-- How external systems are faked: hardware libraries replaced in `sys.modules`, cloud clients passed in as mocks, network patched at a given place.
-- Which fixtures or helper classes to reuse.
-- What never to do: real network calls, real file writes outside a temp dir, sleeping.
-- Any entry point that loops forever, and how existing tests stop it.
-
-[The Cat Finder hints file](../examples/cat_finder.md) is an example.
-
-## Step 6. Dry run: triage only
+Read the [safety notes](REFERENCE.md#safety) and [set up a provider](REFERENCE.md#providers), then start small. `--limit` caps the number of mutants, but one mutant can take several model calls.
 
 ```bash
+uv run mutation-agent --dry-run --limit 1
 uv run mutation-agent --dry-run --limit 30
 ```
 
-Open `.mutation_agent_cache/runs/<id>/triage.json` and spot-check about ten verdicts against the code:
+Compare about ten verdicts in `.mutation_agent_cache/runs/<id>/triage.json` with the code:
 
-- An `ignore` on something that is clearly a bug means the model is too lenient. Use a stronger triage model or add a hint.
-- A `report_bug` must describe a mutant that is *better* than the current code. Read these closely, because they are the most valuable output.
-- A `write_test` needs a concrete distinguishing input. A vague one predicts a failed generation.
+- **`ignore`** on a clear bug means the model is too lenient. Use a stronger triage model or add a hint.
+- **`write_test`** needs a concrete input that separates the two versions. A vague one predicts a failed test.
+- **`report_bug`** must describe a mutant that is *better* than your code. Read these closely: they are the most valuable output.
 
-## Step 7. Write tests, with you approving each one
+## 6. Generate and review tests
 
 ```bash
 uv run mutation-agent --limit 10
 ```
 
-Each test you are shown has already passed every gate (see [the reference](REFERENCE.md)). Approve it or reject it. Accepted tests stay in `test_file`; review them with `git diff` and commit them yourself.
+Every test you see has passed [all the checks](REFERENCE.md#checks-on-tests), but it can still be a bad test. Before you keep it, ask:
 
-When the results look right, switch to unattended mode:
+- Does it test behavior someone relies on, or an accident such as an exact log string?
+- Do its name and assertion make sense without knowing about the mutant?
+- Does it mock only what it must? Heavy mocking means the code needs a refactor.
+- Would it survive a reasonable refactor of the function?
+
+Accepted tests stay in `test_file`. Review them with `git diff` and commit them yourself. Once you trust the results, run unattended:
 
 ```bash
-uv run mutation-agent --auto --pr each      # one small PR per test, easy to review
-uv run mutation-agent --auto --pr batch     # one PR for the whole run
+uv run mutation-agent --auto --pr each    # one small PR per test
+uv run mutation-agent --auto --pr batch   # one PR for the whole run
 ```
 
-## Step 8. Review the tests like any other code
+Close any PR that fails the review. `mutation-agent stats` compares merged with closed PRs, which is the best measure of quality.
 
-A test that passes the gates can still be a bad test. Check:
+To write tests for a branch, use `--diff-base` without `--pr`. The tests stay on your current branch, because PRs are built from the base branch and wouldn't contain your changes.
 
-- [ ] Does it test behavior someone relies on? Or does it pin down an accident (an exact log string, an internal call order)?
-- [ ] Is it readable without the mutant? Its name and assertion should explain themselves.
-- [ ] Does it mock only what it must? Heavy mocking means the code needs a refactor (see step 2).
-- [ ] Would it survive a reasonable refactor of the function?
+### Work interactively
 
-Close any PR that fails these checks. The `stats` command counts merged versus closed PRs, which is the real quality measure.
+The automated loop suits code that is already easy to test. For larger changes, run `uv run mutation-agent install-skill` and ask an `agy` session to harden your tests. It can read the whole repository, refactor and choose the right test file.
 
-## Step 9. Answer the questions
+However a test was written, check it with:
 
-`bug_reports.md` (or the issues, with `--file-issues`) asks one question per finding: "When X, the code does Y; a small change makes it do Z instead. Is Y intended?"
+```bash
+uv run mutation-agent verify <mutant_name> tests/test_file.py::test_name
+```
+
+## 7. Answer the bug questions
+
+`bug_reports.md` asks one question per finding: "When X, the code does Y. The mutant does Z instead. Is Y intended?" Use `--file-issues` to open these as GitHub issues.
 
 - **Not intended:** fix the code. The mutant usually shows how.
 - **Intended:** write a test that documents the behavior, so the next run doesn't ask again.
 
-## Step 10. Keep it running
+## 8. Keep it running
 
-Run `uv run mutation-agent --no-llm --diff-base origin/main` locally after fetching the base branch. This compares tracked files to the merge base, including working tree edits. It selects whole changed functions and methods. A change to module constants or tests alone needs a full run.
+**On every pull request,** check the changed functions. Copy the [example workflow](../examples/mutations.yml) into `.github/workflows/` and adjust the push branch. It writes to the job summary and maintains one comment on PRs from the same repository. Forks and Dependabot get only the summary. Keep credentials and generated code out of PR jobs, and run model-backed triage separately on trusted revisions.
 
-Copy [the example workflow](../examples/mutations.yml) into `.github/workflows/mutations.yml` and adjust the push branch. CI tests the suite and writes the changed-function report to the job summary. A separate job updates a marked bot comment for eligible same-repository PRs. Forks and Dependabot get the job summary. Keep credentials and generated code out of PR jobs. Run model-backed triage on trusted revisions separately. To post reviewed questions, use `--dry-run --comment-pr N` with the same diff base. Each explicit CLI request posts a new comment.
+To run the same check locally:
 
-Before releases, repeat a full run. Review any new gaps, compare counts, and record the reasoning for surviving equivalents. Look at merged versus closed test PRs with `stats`. A useful stopping point is when each material behavior is tested and each possible bug has a decision.
+```bash
+git fetch origin main
+uv run mutation-agent --no-llm --diff-base origin/main
+```
 
-## Worked example from cat_finder
+This mode doesn't see changes to module constants or changes to tests alone. Those need a full run.
 
-Both runs used mutmut 3.10.0 on `cat_finder.py` with the same exclusions for print and logging statements. The refactor changed the set of possible mutations, so compare the two complete runs. These scores measure the detector only. The framework has its own tests.
+**Before each release,** repeat the full run, review new gaps and record why any remaining survivors are equivalent. You can stop when each material behavior is tested and each possible bug has a decision.
 
-| Revision | Detector tests | Killed | Survived | No tests | Score |
-|---|---:|---:|---:|---:|---:|
-| `1fde42f` with the new configuration | 39 | 202 | 258 | 4 | 43.5% |
-| `55429d3` after hardening | 70 | 456 | 9 | 0 | 98.1% |
-
-First split the hardware setup and one capture cycle out of `main()`. Then test the behavior at boundaries. For example, a second detection at exactly 75% must not write a record. On a button press, verify that the camera, S3 object and database rows refer to the same frame. Also simulate errors. A failed upload must leave the local image intact, and a processing error must release the camera request.
-
-All nine survivors remained in the score. Manual review found no observable difference under the current contracts.
-
-| Location | Count | Why the change appears equivalent |
-|---|---:|---|
-| `process_detection` upload calls | 4 | If the object name is absent or `None`, the helper uses the basename of the saved path. That is already the object name. |
-| `process_detection` fallback | 1 | Both `None` and an empty list take the branch that preserves the previous label. |
-| `register_button` | 2 | The handler uses the edge level and ignores the GPIO number and tick. |
-| `load_model` | 1 | Opening the labels file without a mode defaults to reading text. |
-| `TimestampedStream.write` | 1 | The private flag is only tested for truth. Both `None` and `False` keep subsequent fragments on the same line. |
-
-Revisit these decisions when the helper contracts change. Keep a record of the input and expected effect for any new gap. To reproduce the detector check locally, run `uv run --locked mutation-agent --no-llm`. The camera, GPIO and AWS calls are mocked.
-
-## Other languages
-
-The method carries over: three-way triage, the gates, questions for mutants that are better than the code, and diff-scoped runs. The implementation relies on Python ASTs, pytest and mutmut. Port the source mapping, insertion, lint, test execution and reporting adapters to the target language. Possible runners include the following.
-
-| Language | Mutation tool |
-|---|---|
-| JavaScript / TypeScript, C#, Scala | Stryker |
-| Java / Kotlin (JVM) | PIT (pitest) |
-| Rust | cargo-mutants |
-| Go | gremlins, go-mutesting |
-| PHP | Infection |
-| C / C++ | Mull |
-
-You need four things from the tool:
-
-1. A list of open mutants with diffs.
-2. A way to rerun one mutant.
-3. Where each mutant is in the source.
-4. Mutants that live outside your real source files, or a backup you can always restore.
+**When you upgrade,** change the pinned commit, then review the lockfile and the offline score.
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
-| Codex cannot start | Check `codex login status`, the CLI version and plan usage. Use `--no-llm` for an offline report. |
-| "Model ... cannot be used", or every triage call fails | Check the provider error, model access and available credit. To switch models, set `AGENTIC_TRIAGE_MODEL` and `AGENTIC_GENERATE_MODEL`. |
-| `RateLimitError ... no credits remaining` | The API account is out of credit. |
+| Codex or `agy` cannot start | Check `codex login status` or `agy usage`, the CLI version and plan usage. Use `--no-llm` for an offline report. |
+| "Model ... is not available", or every triage call fails | Check the provider error, model access and credit. Switch models with `--triage-model` and `--model`. |
+| `RateLimitError ... no credits remaining` | The OpenAI API account is out of credit. |
 | "The test suite fails before any change" | Fix the suite first. mutmut also refuses to run on a failing suite. |
-| mutmut: "forced fail check" or "clean run" errors | The tests fail inside `mutants/`, usually because of a file mutmut didn't copy. Add it to `also_copy`. |
-| Every mutant reported as a segfault on macOS | A fork-safety problem in a test dependency. Set `process_isolation = "forkserver"` in `[tool.mutmut]`. |
-| Generated tests keep failing at `suite` | The test leaks state, such as patched modules or changed globals. Add a hint about how the existing tests clean up. |
-| Generated tests keep failing at `mutant` | The triage's distinguishing input is wrong, or the mutant is equivalent. Look at the attempts in `events.jsonl`. |
-| Diff mode finds no mutants | `guess_module` maps `src/pkg/mod.py` to `pkg.mod`. If mutmut names modules differently in your layout, run without `--diff-base` and use `--only`. |
+| mutmut: "forced fail check" or "clean run" errors | The tests fail inside `mutants/`, usually because mutmut didn't copy a file. Add it to `also_copy` in `[tool.mutmut]`. |
+| Results don't change after you edit a test | mutmut is reusing old results. Set `on_dependency_change = "rerun"` in `[tool.mutmut]`. |
+| Every mutant is reported as a segfault on macOS | A test dependency isn't fork-safe. Set `process_isolation = "forkserver"` in `[tool.mutmut]`. |
+| Generated tests keep failing at `suite` | The test leaks state, such as patched modules or changed globals. Add a hint about how existing tests clean up. |
+| Generated tests keep failing at `mutant` | The triage chose a wrong input, or the mutant is equivalent. Look at the attempts in `events.jsonl`. |
+| Diff mode finds no mutants | Diff mode works out module names from `source_paths`, so `src/pkg/mod.py` becomes `pkg.mod`. If mutmut uses other names in your layout, use `--only` without `--diff-base`. |
 
-## Why triage comes before test generation
+## Other languages
 
-An earlier cat_finder run proposed asserting that empty camera output raises `IndexError`. The mutant preserved the previous detections. A test for the crash would have prevented that potential fix. Treat cases like this as questions for a maintainer. Only encode the behavior once the contract is clear.
+Mutation Agent only supports Python, but the method carries over. You need a mutation tool that lists surviving mutants with diffs and source locations, reruns a single mutant, and never leaves your real source modified.
 
-The approach draws on [mutation-guided test generation at Meta](https://arxiv.org/abs/2501.12862) and [just-in-time catching tests](https://arxiv.org/abs/2601.22832). Check the [mutmut release history](https://github.com/boxed/mutmut/blob/main/HISTORY.rst) and rerun the framework integration suite before updating the pin.
+Candidates: Stryker (JavaScript, TypeScript, C#, Scala), PIT (Java, Kotlin), cargo-mutants (Rust), gremlins or go-mutesting (Go), Infection (PHP) and Mull (C, C++).
